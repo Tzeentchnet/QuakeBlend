@@ -1,7 +1,7 @@
 """Quake 3 ``.map`` parser.
 
 Reuses the shared text tokenizer from :mod:`map_q1`. Standard brushes,
-``brushDef3`` blocks, and ``patchDef2`` blocks are all captured by the
+brush primitives, and ``patchDef2`` blocks are all captured by the
 upstream parser; this module re-exports the result and provides helpers
 that the import runner uses to materialise patches.
 """

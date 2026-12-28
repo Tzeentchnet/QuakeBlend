@@ -16,7 +16,8 @@ the existing texture/WAD paths. These settings initialize new MAP/BSP file-brows
 imports. Save Preferences if Blender's automatic preference saving is disabled.
 
 MAP and BSP lighting have separate defaults: Blender Lighting for MAP, Fullbright
-for BSP. The MAP lighting selector does not offer Baked. Clip/hint defaults apply
+for BSP. They affect only Q3 imports that use shader materials. The MAP lighting
+selector does not offer Baked. Clip/hint defaults apply
 only to MAP, as does the MAP geometry default; landmark stitching applies only
 to GoldSrc BSP. Source-game selection and the scene-specific stitch target remain
 per-import choices. **Replace Existing Q1/Q2/Q3** is off by default, preserving
@@ -109,7 +110,7 @@ are converted from CSG planes into Blender meshes.
 - **Replace Existing Import** applies the transactional exact-one replacement
   behavior described above. It is disabled by default.
 - **Source game** selects `Auto`, `Quake 1`, `Quake 2`, or `Quake 3`. Auto
-  detects Q2 face trailers, Q3 `brushDef3` and `patchDef2` blocks, and
+  detects Q2 face trailers, brush-primitive and `patchDef2` blocks, and
   path-like Q3 shader names. Ambiguous files fall back to Q1 behavior.
 - **Geometry** selects **Per Brush** or **Merged World**. Merged World preserves
   each face's source provenance, material assignment, and UVs, and partitions
@@ -125,7 +126,7 @@ are converted from CSG planes into Blender meshes.
   importing their brush geometry. It is enabled by default.
 - **Lights** controls entities whose classname begins with `light`. It
   is enabled by default and only applies when entity import is enabled.
-- **Cameras** controls player-start and intermission camera entities.
+- **Cameras** controls player-start and `info_intermission` camera entities.
   It is enabled by default and only applies when entity import is enabled.
   Disabling it skips those entities rather than replacing them with empties.
 - **Light Energy** scales converted point-light wattage. Its
@@ -181,6 +182,10 @@ The [asset-preparation tool](../scripts/prepare_q3_assets.py) can create a selec
 subset from a local package set that you are authorized to use. PK3 browsing is
 not part of the importer.
 
+MAP files leave out the `textures/` prefix that Q3 compilers add, so the face
+name `base_wall/concrete` resolves to `textures/base_wall/concrete`. Names that
+already include the prefix also work. Object metadata keeps the name as written.
+
 Shader mode resolves definitions before same-name images, supports packed
 animation frames, UV motion, vertex waves, ordered blending and alpha tests.
 MAP projection dimensions use the editor image, or first runtime image, even
@@ -196,7 +201,9 @@ missing or invalid dimensions produce a warning and the 64x64 fallback.
   lets scene lights illuminate lit stages. Additive/unlit stages retain their
   shader behavior. This mode can be dark without suitable Blender lights.
 - **Baked**, BSP only: retains the previous lightmap and vertex-color appearance
-  without applying additional scene lighting to the composed result.
+  without applying additional scene lighting to the composed result. Lightmaps
+  that q3map2 stored as external images are not read; those surfaces use vertex
+  colors, with a warning.
 
 **Animation** controls texture frames, UV motion and stage color/alpha waves.
 Disabling it freezes stage time at zero, including the first animation frame,
@@ -215,8 +222,11 @@ pipeline does not reproduce Q3 hardware gamma/overbright settings; Baked may loo
 darker than the game. See [Quake 3 shader materials](q3-shaders.md) for supported
 stages, animation behavior, asset preparation, and remaining limitations.
 
-Q3 `brushDef3` brushes are converted to mesh geometry. Their texture matrices
-are decomposed into Standard projection parameters for UV generation.
+Brush primitives are converted to mesh geometry, with UVs computed from each
+face's texture matrix. Both block types are read: Quake 3 `brushDef`, which
+defines planes by three points, and Doom 3 `brushDef3`, which uses plane
+equations. The root collection records the texture sizes in `qb_texture_sizes`
+for conversion to Q1 or Q2 on export.
 
 Q3 `patchDef2` surfaces are tessellated into meshes at the selected level.
 Each patch object stores its original data for future round-trip work:
@@ -256,10 +266,15 @@ The BSP models lump is honored. World geometry and entity-owned submodels are
 created separately, so moving brushes such as `func_door`, `func_plat`, and
 trigger models are not welded into the world mesh. Each generated object is
 tagged with `qb_bsp_model_index`; an entity-owned model also receives the
-owner's `qb_prop_<key>` values.
+owner's `qb_prop_<key>` values. Compilers store these models relative to their
+entity's `origin`, which becomes the object's location. An entity represented by
+its model does not also get an empty.
 
 Q3 triangle soups, mesh vertices, and curved patch faces are converted to
 Blender geometry. Patch faces use the operator's tessellation level.
+
+Face normals point toward the visible side of each surface, so backface culling
+behaves as it does in the game.
 
 Q1, Q2, and Q3 BSP root collections store the resolved source path in
 `qb_source_bsp`, its canonical identity in `qb_source_identity`, and the
@@ -363,7 +378,9 @@ per import and searched recursively.
 QuakeBlend supports these material behaviors:
 
 - Q1 and Q2 indexed-color fullbright pixels contribute emission.
-- Q2 light, sky, and transparency surface flags affect generated materials.
+- Q2 light, sky, and transparency flags affect generated materials. They are
+  read from the WAL file; flags set on individual MAP or BSP faces do not change
+  the material.
 - Q2 warp and flowing flags are parsed but are not currently applied to
   Blender materials.
 - Missing or unreadable textures use a packed magenta placeholder material
@@ -378,9 +395,11 @@ Entities with valid origins become native Blender objects:
 
 - Quake classnames beginning with `light` become point lights. `_color`
   supplies their color when valid. GoldSrc uses the rules above.
-- Player starts, deathmatch starts, cooperative starts, and intermission
-  points become cameras with a 90-degree horizontal field of view.
-- Other point entities become empties.
+- Player starts, deathmatch starts, cooperative starts, and Q1
+  `info_intermission` points become cameras with a 90-degree horizontal field of
+  view.
+- Other point entities become empties, including the `info_player_intermission`
+  used by Q2 and Q3.
 
 Camera orientation uses `mangle` pitch/yaw/roll when present, otherwise
 `angle` yaw. Positive pitch looks downward; roll is applied around the

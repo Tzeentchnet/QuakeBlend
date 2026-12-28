@@ -249,3 +249,33 @@ def test_validate_rejects_incomplete_triangle_indices() -> None:
     )
     with pytest.raises(ValueError, match=r"meshvert count 4.*multiple of 3"):
         bsp.validate()
+
+
+def _single_face_bsp(lm_index: int, lightmap_count: int) -> bsp_q3.Bsp:
+    vertex = bsp_q3.Vertex(
+        pos=bsp_q3.Vec3(0.0, 0.0, 0.0),
+        tex_uv=(0.0, 0.0),
+        lm_uv=(0.0, 0.0),
+        normal=bsp_q3.Vec3(0.0, 0.0, 1.0),
+        color=(255, 255, 255, 255),
+    )
+    return bsp_q3.Bsp(
+        textures=[bsp_q3.Texture("textures/test", 0, 0)],
+        vertices=[vertex] * 3,
+        lightmaps=[b""] * lightmap_count,
+        faces=[_face(lm_index=lm_index)],
+    )
+
+
+@pytest.mark.parametrize("lm_index,lightmap_count", [
+    (-1, 1), (-2, 1), (-3, 1),  # q3map2 marks vertex-lit surfaces with -3
+    (0, 1),
+    (2, 0),                     # lightmaps stored as external images
+])
+def test_validate_accepts_compiler_lightmap_indices(lm_index: int, lightmap_count: int) -> None:
+    _single_face_bsp(lm_index, lightmap_count).validate()
+
+
+def test_validate_rejects_lightmap_past_the_end() -> None:
+    with pytest.raises(ValueError, match=r"lightmap 1 out of range \(lightmap_count=1\)"):
+        _single_face_bsp(1, 1).validate()

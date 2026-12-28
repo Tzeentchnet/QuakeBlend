@@ -9,13 +9,14 @@ Steps applied in order:
 1. **Texture remap** — optional ``{src: dst}`` mapping; ``"*"`` is a fallback
    for everything not explicitly listed.
 2. **Trailing fields** — ``contents/surface_flags/value`` stripped for Q1
-   targets, preserved for Q2, kept on the texture matrix for Q3.
-3. **brushDef3 normalization** — when target is Q1/Q2 each Q3 ``brushDef3``
-   brush is reparsed and each face is decomposed into a Standard face via
-   :func:`quakeblend.formats.brushdef3.to_standard_face`.
-4. **Patch handling** — ``"tessellate"`` (default for Q1/Q2) replaces each
-   ``patchDef2`` brush with a fan of thin extruded brushes; ``"drop"``
-   removes them with a warning; ``"keep"`` is only legal when target is Q3.
+   targets, preserved for Q2 and Q3.
+3. **Brush-primitive normalization** — when target is Q1/Q2 each ``brushDef``
+   or ``brushDef3`` brush is reparsed and each face is decomposed into a
+   Standard face via :func:`quakeblend.formats.brushdef3.to_standard_face`.
+4. **Patch handling** — ``"tessellate"`` replaces each ``patchDef2`` brush with
+   a fan of thin extruded brushes; ``"drop"`` removes them with a warning;
+   ``"keep"`` is only legal when target is Q3. The default, ``"auto"``, keeps
+   patches for Q3 and tessellates them for Q1/Q2.
 """
 
 from __future__ import annotations
@@ -30,18 +31,23 @@ from .map_q1 import MapBrush, MapEntity, MapFace, MapFile, TexInfo
 
 
 Game = Literal["q1", "q2", "q3"]
-PatchHandling = Literal["tessellate", "drop", "keep"]
+PatchHandling = Literal["auto", "tessellate", "drop", "keep"]
 
 
 @dataclass
 class ConvertOptions:
     texture_map: Optional[Dict[str, str]] = None
-    patch_handling: PatchHandling = "tessellate"
+    patch_handling: PatchHandling = "auto"
     tessellation_level: int = 5
     extrusion_thickness: float = 1.0
     """How thick (in Quake units) tessellated patch quads are extruded."""
     skip_texture: str = "skip"
     """Texture used for the bottom/back faces of extruded patch brushes."""
+    texture_sizes: Dict[str, tuple[int, int]] = field(default_factory=dict)
+    """Pixel sizes by source texture name, for brush-primitive conversion.
+
+    Their matrices are relative to the texture, unlike Standard scales. Names
+    not listed are treated as 64×64 and reported."""
 
 
 @dataclass
@@ -91,21 +97,25 @@ def _strip_q2_fields(tex: TexInfo) -> TexInfo:
     )
 
 
-# ----------------------------------------------------- brushDef3 → standard
+# ----------------------------------------------- brush primitive → standard
 
 
-def _normalize_brushdef3(brush: MapBrush, report: ConvertReport) -> MapBrush:
-    """Reparse a ``brushDef3`` brush (if not already parsed) and convert each
-    face to a Standard face."""
-    if brush.raw_kind not in ("brushDef3", "brushDef"):
-        return brush
+def _normalize_primitive(brush: MapBrush, options: ConvertOptions,
+                         report: ConvertReport, unsized: set[str]) -> MapBrush:
+    """Convert a brush primitive, parsing it if needed, to a Standard brush."""
     try:
-        result = bd3_mod.to_standard_brush(brush)
-    except (ValueError, StopIteration) as exc:
-        report.errors.append(f"failed to parse brushDef3 brush: {exc}")
+        faces = []
+        for face in bd3_mod.parse_primitive_brush(brush).faces:
+            size = options.texture_sizes.get(face.tex.name)
+            if size is None:
+                unsized.add(face.tex.name)
+                size = bd3_mod.DEFAULT_TEXTURE_SIZE
+            faces.append(bd3_mod.to_standard_face(face, size))
+    except ValueError as exc:
+        report.errors.append(f"failed to convert {brush.raw_kind} brush: {exc}")
         return brush
     report.brushdef3_converted += 1
-    return result
+    return MapBrush(faces=faces)
 
 
 # ----------------------------------------------------- patch tessellation
@@ -192,30 +202,30 @@ def convert(mf: MapFile, *, source: Game, target: Game,
         options = ConvertOptions()
     if options.patch_handling == "keep" and target != "q3":
         raise ValueError("patch_handling='keep' is only valid for target='q3'")
+    patch_handling = options.patch_handling
+    if patch_handling == "auto":
+        patch_handling = "keep" if target == "q3" else "tessellate"
 
     report = ConvertReport()
+    unsized: set[str] = set()
     new_entities: List[MapEntity] = []
 
     for ent in mf.entities:
         new_brushes: List[MapBrush] = []
         for brush in ent.brushes:
             kind = brush.raw_kind
-            # 1. brushDef3 normalization
-            if kind in ("brushDef3", "brushDef") and target in ("q1", "q2"):
-                brush = _normalize_brushdef3(brush, report)
+            # 1. brush-primitive normalization
+            if kind in bd3_mod.PRIMITIVE_KINDS and target in ("q1", "q2"):
+                brush = _normalize_primitive(brush, options, report, unsized)
                 kind = brush.raw_kind
 
             # 2. patch handling
             if kind == "patchDef2":
-                if options.patch_handling == "keep":
-                    if target != "q3":
-                        report.warnings.append(
-                            "patch kept but target is not q3; output may be invalid"
-                        )
+                if patch_handling == "keep":
                     new_brushes.append(_remap_brush_textures(brush, options.texture_map,
                                                              target, report))
                     continue
-                if options.patch_handling == "drop":
+                if patch_handling == "drop":
                     report.warnings.append(
                         f"dropped patchDef2 brush (target={target})")
                     report.patches_dropped += 1
@@ -246,13 +256,20 @@ def convert(mf: MapFile, *, source: Game, target: Game,
                 report.patches_dropped += 1
                 continue
 
-            # 3. standard / brushDef3-already-handled brushes
+            # 3. standard brushes, and brush primitives for a Q3 target
             new_brushes.append(_remap_brush_textures(brush, options.texture_map, target,
                                                      report))
 
         new_entities.append(MapEntity(properties=dict(ent.properties),
                                       brushes=new_brushes))
 
+    if unsized:
+        names = sorted(unsized)
+        shown = ", ".join(names[:10]) + (", ..." if len(names) > 10 else "")
+        report.warnings.append(
+            f"Unknown size for {len(names)} texture(s) on brush primitives; "
+            f"texture scale assumes 64x64: {shown}"
+        )
     return MapFile(entities=new_entities), report
 
 
@@ -261,11 +278,11 @@ def _remap_brush_textures(brush: MapBrush,
                           target: Game,
                           report: Optional[ConvertReport] = None) -> MapBrush:
     """Apply texture remap + trailing-field strip per face for the target game."""
-    if (brush.raw_kind in ("brushDef3", "brushDef")
+    if (brush.raw_kind in bd3_mod.PRIMITIVE_KINDS
             and not brush.faces
             and texture_map is not None):
         try:
-            parsed = bd3_mod.parse_brushdef3_block(brush.raw_payload)
+            parsed = bd3_mod.parse_primitive_brush(brush)
         except ValueError as exc:
             if report is not None:
                 report.warnings.append(
@@ -300,11 +317,9 @@ def _remap_brush_textures(brush: MapBrush,
             return brush
         new_name = _remap_texture(name, texture_map)
         if new_name != name:
-            new_payload = patch_mod.serialize_patch_def2(new_name, patch)
-            # Store the legacy brace-less body; the writer accepts both this
-            # representation and the parser's brace-inclusive raw payload.
-            inner = _strip_block(new_payload)
-            return MapBrush(faces=[], raw_kind="patchDef2", raw_payload=inner)
+            # Drop the leading keyword line; payloads keep their own braces.
+            block = patch_mod.serialize_patch_def2(new_name, patch)
+            return MapBrush(raw_kind="patchDef2", raw_payload=block.partition("\n")[2])
         return brush
 
     new_faces = []
@@ -316,15 +331,3 @@ def _remap_brush_textures(brush: MapBrush,
         new_faces.append(MapFace(p1=face.p1, p2=face.p2, p3=face.p3, tex=tex))
     return MapBrush(faces=new_faces, raw_kind=brush.raw_kind,
                     raw_payload=brush.raw_payload)
-
-
-def _strip_block(block: str) -> str:
-    """Return the legacy brace-less body from a serialized raw brush block."""
-    lines = block.splitlines()
-    if lines and lines[0].strip() in ("patchDef2", "patchDef3", "brushDef3", "brushDef"):
-        lines = lines[1:]
-    if lines and lines[0].strip() == "{":
-        lines = lines[1:]
-    if lines and lines[-1].strip() == "}":
-        lines = lines[:-1]
-    return "\n".join(lines)

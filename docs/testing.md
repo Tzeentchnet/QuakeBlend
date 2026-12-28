@@ -13,7 +13,8 @@ python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
-The development extra installs pytest and Ruff.
+The development extra installs pytest, Ruff, and Pillow, which the
+publication-image tests need.
 
 ## Python tests
 
@@ -109,9 +110,12 @@ The script exercises:
   exact-one preflight errors, rollback with the old root intact, orphan ownership
   cleanup, shared materials/images, root-name restoration, merged-world transform
   rejection, and explicit GoldSrc rejection
-- synthetic Q1, Q2, and Q3 MAP workflows
+- synthetic Q1, Q2, and Q3 MAP workflows, including Q3 text as editors write it:
+  `brushDef` brushes, a non-square patch, names without `textures/`, and detail
+  trailers that survive a default Q3 export
 - texture-name casing and Q2 face metadata
-- BSP and WAD imports, including BSP submodels
+- BSP and WAD imports, including BSP submodels, their entity origins, and
+  face normals that point toward the visible side
 - BSP brush-model/material option combinations for Q1/Q2/Q3, including Q3
   submodel patches and Q2 UV dimensions without materials
 - GoldSrc v30 dispatch, embedded/WAD3/image texture precedence, masked pixels,
@@ -345,7 +349,7 @@ not download or require these assets.
 | Q1 WAD | A lawfully obtained WAD2 archive | Expected textures appear as materials |
 | Q2 MAP | A licensed Q2 source map with explicit face metadata | Brushes render correctly and `qb_face_flags` is present on brush objects |
 | Q2 BSP | A lawfully obtained IBSP38 level and its WAL tree | WAL textures load and documented material rules apply |
-| Q3 MAP | Licensed source fixtures containing each supported primitive | `patchDef2` surfaces are tessellated and `brushDef3` brushes render as geometry |
+| Q3 MAP | Licensed source fixtures containing each supported primitive | `patchDef2` surfaces are tessellated with their visible side outward, and `brushDef` brushes render as textured geometry |
 | Q3 BSP | A lawfully obtained IBSP46 level and prepared dependencies | Triangle soups, patches, and mesh vertices all draw |
 | GoldSrc BSP | A lawfully obtained v30 map with embedded and external textures | WAD3 colors, masked surfaces, UVs, and brush origins agree with the source; unsupported rendering features remain documented |
 | GoldSrc stitching | Two lawfully obtained connected v30 maps | Matching landmarks coincide; geometry, lights and cameras translate together; duplicate imports require an explicit target |

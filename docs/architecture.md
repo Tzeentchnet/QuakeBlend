@@ -97,6 +97,9 @@ keys with Blender's own names. Examples include:
 - `qb_source_map` or `qb_source_bsp`, `qb_source_identity`, and
   `qb_source_game` on MAP and Q1/Q2/Q3 BSP roots
 - `qb_import_scale` on MAP roots
+- `qb_texture_sizes` on MAP roots that contain brush primitives: a JSON object
+  of source texture names to `[width, height]`, used to convert their texture
+  matrices for Q1/Q2 export
 - `qb_entity_index` and `qb_prop_<key>` on entity anchors
 - `qb_bsp_model_index` on BSP geometry
 - `qb_patch_control_grid` and `qb_patch_size` on imported patches

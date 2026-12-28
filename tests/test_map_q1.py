@@ -136,3 +136,33 @@ def test_parse_rejects_excessive_brush_face_count(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="maximum face count 2"):
         map_q1.parse(source)
+
+
+@pytest.mark.parametrize("token,name", [
+    ("{fence01", "{fence01"), ("+0b{x}", "+0b{x}"), ("sky(1)", "sky(1)"),
+    ('"dir name/wall"', "dir name/wall"),
+])
+def test_only_whitespace_ends_a_texture_name(token: str, name: str) -> None:
+    """Masked textures start with ``{``; id's tools split names on whitespace."""
+    standard = map_q1.parse(CUBE_MAP.replace("BRICK1", token))
+    assert {face.tex.name for face in standard.entities[0].brushes[0].faces} == {name}
+    assert len(standard.entities) == 2
+    valve = map_q1.parse(VALVE_FACE.replace("BASE1", token))
+    assert {face.tex.name for face in valve.entities[0].brushes[0].faces} == {name}
+    assert all(face.tex.is_valve220 for face in valve.entities[0].brushes[0].faces)
+
+
+def test_missing_texture_name_raises() -> None:
+    with pytest.raises(ValueError):
+        map_q1.parse(CUBE_MAP[:CUBE_MAP.index("BRICK1")])
+
+
+@pytest.mark.parametrize("opening", ["patchDef2\n{\n", "patchDef2 {"])
+def test_masked_name_does_not_open_a_block(opening: str) -> None:
+    source = ('{\n"classname" "worldspawn"\n{\n' + opening
+              + '{fence\n( 3 3 0 0 0 )\n(\n)\n}\n}\n}\n{\n"classname" "light"\n}\n')
+    if opening.endswith(" {"):
+        source = source.replace("{{fence", "{ {fence")
+    mf = map_q1.parse(source)
+    assert [entity.properties["classname"] for entity in mf.entities] == ["worldspawn", "light"]
+    assert mf.entities[0].brushes[0].raw_payload.count("{fence") == 1

@@ -81,6 +81,12 @@ class ToolSurface:
     resolved: bool = True
 
 
+def q3_shader_name(name):
+    """Add the ``textures/`` that Q3 compilers prepend to MAP texture names."""
+    normalized = name.replace("\\", "/")
+    return name if normalized.casefold().startswith("textures/") else f"textures/{normalized}"
+
+
 def classify_tool_brush(surfaces, game):
     surfaces = tuple(surfaces)
     if any(not surface.resolved for surface in surfaces):
@@ -89,6 +95,8 @@ def classify_tool_brush(surfaces, game):
     names = set()
     for surface in surfaces:
         name = surface.name.replace("\\", "/").casefold()
+        if game == "q3":
+            name = q3_shader_name(name)
         names.add(name)
         if game == "q2" and surface.contents & Q2_CONTENTS_CLIP:
             semantic.add("clip")

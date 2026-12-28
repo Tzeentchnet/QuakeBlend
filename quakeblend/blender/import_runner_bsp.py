@@ -11,6 +11,7 @@ import bpy
 
 from ..formats import bsp_q1, bsp_q2, bsp_q3, palette as palette_mod, patch as patch_mod, wal as wal_mod
 from ..formats.common import Vec3
+from ..formats.entities import parse_origin
 from ..utils.constants import (
     BSP_VERSION_Q1, BSP_VERSION_Q2, BSP_VERSION_Q3, BSP_VERSION_GOLDSRC,
     CAMERA_ENTITY_CLASSNAMES, IBSP_MAGIC,
@@ -89,6 +90,24 @@ def _model_of_face(models: Sequence, face_count: int) -> list[int]:
     return out
 
 
+def _submodel_location(owner: dict[str, str] | None, scale: float,
+                       state) -> tuple[float, float, float]:
+    """Return where the engine draws the submodel owned by ``owner``.
+
+    Compilers store an entity's brushes relative to its ``origin``.
+    """
+    if not owner or not owner.get("origin"):
+        return 0.0, 0.0, 0.0
+    try:
+        x, y, z = parse_origin(owner["origin"])
+    except ValueError as exc:
+        if state:
+            state.warn(f"{owner.get('classname', 'entity')} {owner.get('model')}: {exc}; "
+                       "leaving its brushes at the map origin")
+        return 0.0, 0.0, 0.0
+    return x * scale, y * scale, z * scale
+
+
 def _build_submodel_objects(entities: list[dict[str, str]],
                             models: Sequence,
                             face_records: Sequence[tuple],
@@ -100,12 +119,14 @@ def _build_submodel_objects(entities: list[dict[str, str]],
                             import_brush_entities: bool = True, q3_bsp=None,
                             q3_materials=None, state=None,
                             progress: ImportProgress | None = None,
-                            progress_range: tuple[int, int] = (0, 0)) -> None:
+                            progress_range: tuple[int, int] = (0, 0)) -> set[int]:
     """Build one mesh object per BSP submodel; model 0 is the world.
 
-    ``face_records`` are ``(face_index, polygon, material_slot, uvs)`` tuples.
-    Splitting on the models lump keeps brush entities (doors, platforms,
-    triggers) selectable instead of welding them into the world mesh.
+    ``face_records`` are ``(face_index, polygon, material_slot, uvs)`` tuples,
+    with polygons in BSP order. Splitting on the models lump keeps brush
+    entities (doors, platforms, triggers) selectable instead of welding them
+    into the world mesh. Returns the indices of the models that were built or
+    counted as skipped, whose entities need no object of their own.
     """
     owner_of_model = _entities_by_model(entities)
     model_of_face = _model_of_face(models, face_count)
@@ -119,7 +140,10 @@ def _build_submodel_objects(entities: list[dict[str, str]],
             if not state.options.worldspawn_only:
                 skipped_models.add(model_index)
             continue
-        grouped.setdefault(model_index, []).append(record)
+        # BSP faces run clockwise seen from the front; Blender expects the
+        # opposite, or every surface faces away from the player.
+        face_index, polygon, slot, uvs = record
+        grouped.setdefault(model_index, []).append((face_index, polygon[::-1], slot, uvs[::-1]))
 
     if state:
         state.counts["skipped"] += len(skipped_models)
@@ -154,6 +178,8 @@ def _build_submodel_objects(entities: list[dict[str, str]],
             shader_indices=[q3_bsp.faces[record[0]].texture for record in selected] if q3_bsp else None,
         )
         obj["qb_bsp_model_index"] = model_index
+        if model_index != 0:
+            obj.location = _submodel_location(owner, scale, state)
         if owner is not None:
             builder_entities.tag_entity_properties(obj, owner)
         if state:
@@ -167,6 +193,7 @@ def _build_submodel_objects(entities: list[dict[str, str]],
                 start=progress_range[0],
                 end=progress_range[1],
             )
+    return skipped_models | set(model_indices)
 
 
 def _build_bsp_entities(operator: bpy.types.Operator,
@@ -174,6 +201,7 @@ def _build_bsp_entities(operator: bpy.types.Operator,
                         root: bpy.types.Collection,
                         stem: str,
                         *, scale: float, game: str = "q1", state=None,
+                        handled_models: set[int] = frozenset(),
                         progress: ImportProgress | None = None,
                         progress_range: tuple[int, int] = (0, 0)) -> None:
     if not getattr(operator, "import_entities", True) or (state and state.options.worldspawn_only):
@@ -184,6 +212,9 @@ def _build_bsp_entities(operator: bpy.types.Operator,
     else:
         ent_coll = bpy.data.collections.new(f"{stem}_Entities")
         root.children.link(ent_coll)
+    # A submodel's mesh already stands for its entity and carries its properties.
+    handled_owners = {id(owner) for index, owner in _entities_by_model(entities).items()
+                    if index in handled_models}
     for progress_index, entity in enumerate(entities, start=1):
         if progress is not None:
             progress.update(
@@ -192,7 +223,8 @@ def _build_bsp_entities(operator: bpy.types.Operator,
                 start=progress_range[0],
                 end=progress_range[1],
             )
-        if game == "goldsrc" and entity.get("model", "").startswith("*"):
+        if id(entity) in handled_owners or (
+                game == "goldsrc" and entity.get("model", "").startswith("*")):
             continue
         classname = entity.get("classname", "entity")
         categories = {"trigger"} if is_trigger(entity) else set()
@@ -359,7 +391,7 @@ def _import_q1(operator: bpy.types.Operator, context: bpy.types.Context,
     _set_bsp_source_metadata(root, filepath, "q1")
     geom_coll = state.collection(root, f"{filepath.stem}_Geometry")
 
-    _build_submodel_objects(
+    handled_models = _build_submodel_objects(
         bsp.entities,
         bsp.models,
         face_records,
@@ -377,7 +409,7 @@ def _import_q1(operator: bpy.types.Operator, context: bpy.types.Context,
     progress.phase(800)
     _build_bsp_entities(
         operator, bsp.entities, root, filepath.stem, scale=scale, state=state,
-        progress=progress, progress_range=(800, 950),
+        handled_models=handled_models, progress=progress, progress_range=(800, 950),
     )
     progress.phase(950)
     state.finish(root)
@@ -560,7 +592,7 @@ def _import_q2(operator: bpy.types.Operator, context: bpy.types.Context,
     _set_bsp_source_metadata(root, filepath, "q2")
     geom_coll = state.collection(root, f"{filepath.stem}_Geometry")
 
-    _build_submodel_objects(
+    handled_models = _build_submodel_objects(
         bsp.entities,
         bsp.models,
         face_records,
@@ -578,7 +610,7 @@ def _import_q2(operator: bpy.types.Operator, context: bpy.types.Context,
     progress.phase(800)
     _build_bsp_entities(
         operator, bsp.entities, root, filepath.stem, scale=scale, state=state,
-        progress=progress, progress_range=(800, 950),
+        handled_models=handled_models, progress=progress, progress_range=(800, 950),
     )
     progress.phase(950)
     state.finish(root)
@@ -661,16 +693,20 @@ def _import_q3(operator: bpy.types.Operator, context: bpy.types.Context,
         q3_materials = builder_q3_materials.Q3Materials(texture_root, context.scene,
             lightmaps=bsp.lightmaps, source_key=hashlib.sha256(filepath.read_bytes()).hexdigest(),
             scale=scale, **state.options.shader_kwargs())
+        if q3_materials.baked and not bsp.lightmaps and any(face.lm_index >= 0 for face in bsp.faces):
+            state.warn("This BSP keeps its lightmaps in external images, which are not read; "
+                       "Baked lighting uses vertex colors")
         material_list = []
         slots = {}
         for index, face in enumerate(bsp.faces):
             progress.update(index + 1, len(bsp.faces), start=150, end=300)
             if not included[index]:
                 continue
-            identity = face.texture, face.lm_index
+            lightmap = face.lm_index if 0 <= face.lm_index < len(bsp.lightmaps) else -1
+            identity = face.texture, lightmap
             if identity not in slots:
                 slots[identity] = len(material_list)
-                material_list.append(q3_materials.get(bsp.textures[face.texture].name, face.lm_index))
+                material_list.append(q3_materials.get(bsp.textures[face.texture].name, lightmap))
             face_slots[index] = slots[identity]
     else:
         material_list = (
@@ -723,7 +759,7 @@ def _import_q3(operator: bpy.types.Operator, context: bpy.types.Context,
 
     progress.phase(550)
     state.counts["skipped"] += len(skipped_models)
-    _build_submodel_objects(
+    handled_models = skipped_models | _build_submodel_objects(
         bsp.entities,
         bsp.models,
         poly_records,
@@ -797,6 +833,8 @@ def _import_q3(operator: bpy.types.Operator, context: bpy.types.Context,
         ]
         patch_obj["qb_patch_size"] = [cw, ch]
         patch_obj["qb_bsp_model_index"] = model_of_face[fi]
+        if model_of_face[fi] != 0:
+            patch_obj.location = _submodel_location(owners.get(model_of_face[fi]), scale, state)
         state.mark(patch_obj, {"trigger"} if is_trigger(owners.get(model_of_face[fi], {})) else set())
         if q3_materials:
             q3_materials.apply(patch_obj)
@@ -807,7 +845,7 @@ def _import_q3(operator: bpy.types.Operator, context: bpy.types.Context,
             qb_log.report(operator, {"WARNING"}, f"Q3 shader {name}: {diagnostic}")
     _build_bsp_entities(
         operator, bsp.entities, root, filepath.stem, scale=scale, state=state,
-        progress=progress, progress_range=(850, 950),
+        handled_models=handled_models, progress=progress, progress_range=(850, 950),
     )
     progress.phase(950)
     state.finish(root)

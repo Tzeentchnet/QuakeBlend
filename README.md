@@ -19,8 +19,8 @@ Repository: <https://github.com/Tzeentchnet/QuakeBlend>
   and entity metadata. See the [GoldSrc limitations](docs/importing.md#goldsrc-bsp).
 * Optionally align connected GoldSrc maps using changelevel landmarks, with
   explicit target selection for duplicate imports.
-* Convert CSG brushes, Q3 `brushDef3` geometry, and `patchDef2` surfaces into
-  Blender meshes.
+* Convert CSG brushes, brush primitives (Quake 3 `brushDef`, Doom 3
+  `brushDef3`), and `patchDef2` surfaces into Blender meshes.
 * Keep one object per MAP brush by default, or merge standard worldspawn
   brushes into one mesh while leaving brush entities and patches separate.
 * Load Quake 1 WAD2, GoldSrc WAD3, Quake 2 WAL, and Quake 3 images and shader

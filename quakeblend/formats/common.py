@@ -8,9 +8,13 @@ available inside Blender).
 from __future__ import annotations
 
 import math
+import re
 import struct
 from dataclasses import dataclass
 from typing import BinaryIO, Iterable
+
+
+_BLOCK_TOKEN = re.compile(r'''//[^\n]*|/\*.*?\*/|"[^"\n]*"|[()]|[^\s()"]+''', re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -167,6 +171,24 @@ def parse_finite_float(value: str, *, context: str = "number") -> float:
     if not math.isfinite(parsed):
         raise ValueError(f"{context} must be finite, got {value!r}")
     return parsed
+
+
+def tokenize_block(payload: str) -> list[str]:
+    """Split a captured ``patchDef2`` or brush-primitive block into tokens.
+
+    The enclosing braces are optional and dropped. Quoted strings keep their
+    quotes, so callers can tell them from bare words; see :func:`unquote`.
+    Braces inside the block belong to texture names (``{fence``).
+    """
+    text = payload.strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    return [match.group() for match in _BLOCK_TOKEN.finditer(text)
+            if not match.group().startswith(("//", "/*"))]
+
+
+def unquote(token: str) -> str:
+    return token[1:-1] if len(token) >= 2 and token[0] == token[-1] == '"' else token
 
 
 def require_finite(values: Iterable[float], *, context: str) -> None:

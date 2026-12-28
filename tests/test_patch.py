@@ -129,3 +129,52 @@ def test_tessellate_rejects_mismatched_control_count() -> None:
 def test_tessellate_rejects_excessive_level() -> None:
     with pytest.raises(ValueError, match="level must not exceed 16"):
         patch_mod.tessellate(_flat_3x3(), level=17)
+
+
+# Width 5, height 3: five groups (columns) of three points, as every Q3 editor
+# and compiler writes it. x follows the width, y the height.
+WIDE_PATCH = """
+{
+base_wall/{pipe
+( 5 3 0 0 0 )
+(
+( ( 0 0 0 0 0 ) ( 0 16 0 0 0.5 ) ( 0 32 0 0 1 ) )
+( ( 8 0 0 0.25 0 ) ( 8 16 0 0.25 0.5 ) ( 8 32 0 0.25 1 ) )
+( ( 16 0 0 0.5 0 ) ( 16 16 0 0.5 0.5 ) ( 16 32 0 0.5 1 ) )
+( ( 24 0 0 0.75 0 ) ( 24 16 0 0.75 0.5 ) ( 24 32 0 0.75 1 ) )
+( ( 32 0 0 1 0 ) ( 32 16 0 1 0.5 ) ( 32 32 0 1 1 ) )
+)
+}
+"""
+
+
+def test_patch_def2_groups_are_columns() -> None:
+    name, p = patch_mod.parse_patch_def2_block(WIDE_PATCH)
+    assert name == "base_wall/{pipe"
+    assert (p.width, p.height) == (5, 3)
+    for x in range(5):
+        for y in range(3):
+            assert p.get(x, y) == patch_mod.Control(Vec3(x * 8, y * 16, 0), (x / 4, y / 2))
+
+
+def test_patch_front_faces_width_cross_height() -> None:
+    """The visible side matches compiled patches: width direction x height direction."""
+    _, p = patch_mod.parse_patch_def2_block(WIDE_PATCH)
+    tess = patch_mod.tessellate(p, level=2)
+    for quad in tess.quads:
+        a, b, c, d = (tess.vertices[index] for index in quad)
+        assert (c - a).cross(d - b).z > 0
+
+
+def test_patch_def2_rejects_row_order() -> None:
+    rows = """
+    base_wall/pipe
+    ( 5 3 0 0 0 )
+    (
+    ( ( 0 0 0 0 0 ) ( 8 0 0 0 0 ) ( 16 0 0 0 0 ) ( 24 0 0 0 0 ) ( 32 0 0 0 0 ) )
+    ( ( 0 1 0 0 0 ) ( 8 1 0 0 0 ) ( 16 1 0 0 0 ) ( 24 1 0 0 0 ) ( 32 1 0 0 0 ) )
+    ( ( 0 2 0 0 0 ) ( 8 2 0 0 0 ) ( 16 2 0 0 0 ) ( 24 2 0 0 0 ) ( 32 2 0 0 0 ) )
+    )
+    """
+    with pytest.raises(ValueError, match="closing column 0"):
+        patch_mod.parse_patch_def2_block(rows)

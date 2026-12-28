@@ -23,7 +23,7 @@ import math
 from typing import List
 
 from ..utils.constants import MAX_PATCH_DIMENSION, MAX_PATCH_LEVEL
-from .common import Vec3, parse_finite_float
+from .common import Vec3, parse_finite_float, tokenize_block, unquote
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ class Control:
 class Patch:
     width: int                       # M (odd, >= 3)
     height: int                      # N (odd, >= 3)
-    controls: List[Control]          # length = M * N, row-major
+    controls: List[Control]          # length = M * N, row-major (see ``get``)
 
     def get(self, x: int, y: int) -> Control:
         return self.controls[y * self.width + x]
@@ -176,18 +176,14 @@ def parse_patch_def2_block(payload: str) -> tuple[str, Patch]:
           ...
         )
 
+    The grid is written by column: WIDTH groups of HEIGHT control points. The
+    returned :class:`Patch` stores it by row, as compiled BSPs do.
+
     Returns ``(texture_name, patch)``.
     """
-    tokens = _tokenize(payload)
-    # Drop a leading '{' and trailing '}' if present (the upstream MAP tokenizer
-    # captures the patch body verbatim, braces and all).
-    if tokens and tokens[0] == "{":
-        tokens = tokens[1:]
-    if tokens and tokens[-1] == "}":
-        tokens = tokens[:-1]
-    it = iter(tokens)
+    it = iter(tokenize_block(payload))
     try:
-        name = next(it)
+        name = unquote(next(it))
         if next(it) != "(":
             raise ValueError("expected '(' after patch texture name")
         width = int(next(it))
@@ -212,10 +208,11 @@ def parse_patch_def2_block(payload: str) -> tuple[str, Patch]:
         controls: list[Control] = [
             Control(Vec3(0, 0, 0), (0.0, 0.0)) for _ in range(width * height)
         ]
-        for j in range(height):
+        # The file lists WIDTH columns of HEIGHT points each.
+        for i in range(width):
             if next(it) != "(":
-                raise ValueError(f"expected '(' opening row {j}")
-            for i in range(width):
+                raise ValueError(f"expected '(' opening column {i}")
+            for j in range(height):
                 if next(it) != "(":
                     raise ValueError(f"expected '(' opening control ({i},{j})")
                 x = parse_finite_float(next(it), context="patch coordinate")
@@ -227,38 +224,13 @@ def parse_patch_def2_block(payload: str) -> tuple[str, Patch]:
                     raise ValueError("expected ')' closing control")
                 controls[j * width + i] = Control(Vec3(x, y, z), (u, v))
             if next(it) != ")":
-                raise ValueError(f"expected ')' closing row {j}")
+                raise ValueError(f"expected ')' closing column {i}")
         if next(it) != ")":
             raise ValueError("expected ')' closing control grid")
     except StopIteration as exc:
         raise ValueError("malformed patchDef2 block") from exc
 
     return name, Patch(width=width, height=height, controls=controls)
-
-
-def _tokenize(text: str) -> list[str]:
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if c in " \t\r\n":
-            i += 1
-            continue
-        if c == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if c in "()":
-            out.append(c)
-            i += 1
-            continue
-        j = i
-        while j < n and text[j] not in " \t\r\n()":
-            j += 1
-        out.append(text[i:j])
-        i = j
-    return out
 
 
 # ----------------------------------------------------- patchDef2 serializer
@@ -281,15 +253,15 @@ def serialize_patch_def2(name: str, p: Patch, *, indent: str = "  ") -> str:
     lines = ["patchDef2", "{", indent + name,
              indent + f"( {p.width} {p.height} 0 0 0 )",
              indent + "("]
-    for j in range(p.height):
-        row_parts: list[str] = []
-        for i in range(p.width):
+    for i in range(p.width):
+        column: list[str] = []
+        for j in range(p.height):
             c = p.get(i, j)
-            row_parts.append(
+            column.append(
                 f"( {_fmt_num(c.pos.x)} {_fmt_num(c.pos.y)} {_fmt_num(c.pos.z)} "
                 f"{_fmt_num(c.uv[0])} {_fmt_num(c.uv[1])} )"
             )
-        lines.append(indent * 2 + "( " + " ".join(row_parts) + " )")
+        lines.append(indent * 2 + "( " + " ".join(column) + " )")
     lines.append(indent + ")")
     lines.append("}")
     return "\n".join(lines)

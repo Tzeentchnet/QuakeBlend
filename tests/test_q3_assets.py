@@ -81,3 +81,31 @@ def test_changed_file_size_rejected(tmp_path):
     path.write_bytes(b"12345")
     with pytest.raises(ValueError, match="size changed"):
         assets.read(assets.image("one"))
+
+
+def test_map_names_resolve_like_the_compiler(tmp_path):
+    """MAP files say ``base/wall`` where shaders and images say ``textures/base/wall``."""
+    from quakeblend.formats.map_q1 import TexInfo
+    from quakeblend.utils.map_resources import MapResources
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "textures/base").mkdir(parents=True)
+    (tmp_path / "loose").mkdir()
+    (tmp_path / "scripts/base.shader").write_text(
+        "textures/base/clip { surfaceparm playerclip\n{ map textures/base/wall.tga } }")
+    header = bytearray(18)
+    header[2], header[12], header[14], header[16] = 2, 128, 32, 24
+    for name in ("textures/base/wall.tga", "loose/wall.tga"):
+        (tmp_path / name).write_bytes(bytes(header) + bytes(128 * 32 * 3))
+    warnings = []
+    resources = MapResources(None, "q3", "image", sizes={}, shader_mode=True,
+        q3_assets=Q3Assets.from_folder(tmp_path), warn=warnings.append)
+
+    assert resources.shader_name("base/wall") == "textures/base/wall"
+    assert resources.shader_name("textures/base/wall") == "textures/base/wall"
+    assert resources.shader_name("base/missing") == "textures/base/missing"
+    # A root that points inside ``textures`` only resolves the bare name.
+    assert resources.shader_name("loose/wall") == "loose/wall"
+    assert resources.dimensions("base/wall") == resources.dimensions("loose/wall") == (128, 32)
+    assert resources.surface(TexInfo("base/clip")).surfaceparms == ("playerclip",)
+    assert warnings == []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -267,6 +268,7 @@ def _run(operator: bpy.types.Operator, context: bpy.types.Context, filepath: str
         next(iter(projections)) if len(projections) == 1 else "mixed"
     )
 
+    primitive_texture_sizes: dict[str, tuple[int, int]] = {}
     work_total = sum(len(entity.brushes) + 1 for entity in mf.entities)
     work_completed = 0
     for ent_idx, entity in enumerate(mf.entities):
@@ -292,10 +294,10 @@ def _run(operator: bpy.types.Operator, context: bpy.types.Context, filepath: str
             if ent_idx != 0 and not options.import_brush_entities:
                 root["qb_omitted_brushes"][f"{ent_idx}:{brush_idx}"] = "Brush entities excluded"
                 continue
-            if brush.raw_kind in ("brushDef3", "brushDef"):
+            if brush.raw_kind in brushdef3_mod.PRIMITIVE_KINDS:
                 try:
-                    brush = brushdef3_mod.to_standard_brush(brush)
-                except (ValueError, StopIteration) as exc:
+                    brush = map_q1.MapBrush(faces=brushdef3_mod.parse_primitive_brush(brush).faces)
+                except ValueError as exc:
                     state.warn(f"Skipping {brush.raw_kind} brush in entity {ent_idx}: {exc}")
                     continue
             if brush.raw_kind == "patchDef2":
@@ -328,6 +330,7 @@ def _run(operator: bpy.types.Operator, context: bpy.types.Context, filepath: str
                     q2_palette,
                     scale=scale,
                     q3_materials=q3_materials,
+                    shader_name=resources.shader_name(texture_name),
                     create_materials=options.create_materials,
                 )
                 if patch_obj is not None:
@@ -349,7 +352,7 @@ def _run(operator: bpy.types.Operator, context: bpy.types.Context, filepath: str
                 tex_name = src.tex.name
                 # On-demand external texture resolution (Q2 WAL / Q3 image).
                 if options.create_materials and tex_name not in materials and q3_materials is not None:
-                    materials.add(tex_name, q3_materials.get(tex_name))
+                    materials.add(tex_name, q3_materials.get(resources.shader_name(tex_name)))
                 elif options.create_materials and tex_name not in materials and texture_index is not None:
                     info = texture_index.resolve(
                         tex_name,
@@ -360,6 +363,8 @@ def _run(operator: bpy.types.Operator, context: bpy.types.Context, filepath: str
                         if mat is not None:
                             materials.add(tex_name, mat)
                 tex_size = resources.dimensions(tex_name)
+                if src.tex.is_brush_primitive:
+                    primitive_texture_sizes[tex_name] = tex_size
                 enriched.append(BrushFace(
                     plane=csg.plane,
                     vertices=csg.vertices,
@@ -436,7 +441,9 @@ def _run(operator: bpy.types.Operator, context: bpy.types.Context, filepath: str
             )
             state.mark(built, entity_categories)
 
-
+    if primitive_texture_sizes:
+        # Converting a brush primitive's matrix on export needs these.
+        root["qb_texture_sizes"] = json.dumps(primitive_texture_sizes)
     if q3_materials:
         root["qb_q3_material_mode"] = "SHADERS"
         for name, diagnostic in q3_materials.diagnostics.items():
@@ -450,7 +457,8 @@ def _build_patch(operator, brush, collection, name: str,
                  texture_index: qb_paths.TextureRootIndex | None,
                  external_texture_kind: str | None,
                  q2_palette: palette_mod.Palette | None,
-                 *, scale: float, q3_materials=None, create_materials=True) -> bpy.types.Object | None:
+                 *, scale: float, q3_materials=None, shader_name: str = "",
+                 create_materials=True) -> bpy.types.Object | None:
     try:
         tex_name, p = patch_mod.parse_patch_def2_block(brush.raw_payload)
         tess = patch_mod.tessellate(p, level=int(getattr(operator, "patch_level", 5)))
@@ -460,7 +468,7 @@ def _build_patch(operator, brush, collection, name: str,
 
     material = materials.get(tex_name)
     if create_materials and material is None and q3_materials is not None:
-        material = q3_materials.get(tex_name)
+        material = q3_materials.get(shader_name or tex_name)
         materials.add(tex_name, material)
     elif create_materials and material is None and texture_index is not None:
         info = texture_index.resolve(tex_name, kind=external_texture_kind)

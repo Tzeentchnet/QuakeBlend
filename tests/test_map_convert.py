@@ -226,9 +226,7 @@ def test_texture_remap_applies_to_raw_brushdef3() -> None:
         for brush in reparsed.entities[0].brushes
         if brush.raw_kind == "brushDef3"
     )
-    parsed_primitive = map_convert.bd3_mod.parse_brushdef3_block(
-        primitive.raw_payload
-    )
+    parsed_primitive = map_convert.bd3_mod.parse_primitive_brush(primitive)
 
     assert report.errors == []
     assert {
@@ -258,3 +256,80 @@ def test_patch_texture_remap_parse_failure_surfaces_warning() -> None:
     assert converted.entities[0].brushes[0].raw_payload == brush.raw_payload
     assert report.warnings
     assert "failed to remap patchDef2 texture" in report.warnings[0]
+
+
+RADIANT_Q3 = """
+{
+"classname" "worldspawn"
+{
+brushDef
+{
+( -64 64 32 ) ( 64 64 32 ) ( 64 -64 32 ) ( ( 0.0078125 0 0 ) ( 0 0.0078125 0 ) ) base_wall/c_met5_1 134217728 0 0
+( -64 64 32 ) ( -64 64 0 ) ( 64 64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.0078125 0 ) ) base_wall/c_met5_1 134217728 0 0
+( 64 64 32 ) ( 64 64 0 ) ( 64 -64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.0078125 0 ) ) base_wall/c_met5_1 134217728 0 0
+( 64 -64 32 ) ( 64 -64 0 ) ( -64 -64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.0078125 0 ) ) base_wall/c_met5_1 134217728 0 0
+( -64 -64 32 ) ( -64 -64 0 ) ( -64 64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.0078125 0 ) ) base_wall/c_met5_1 134217728 0 0
+( 64 -64 0 ) ( 64 64 0 ) ( -64 64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.0078125 0 ) ) base_wall/c_met5_1 134217728 0 0
+}
+}
+{
+patchDef2
+{
+base_wall/pipe
+( 5 3 0 0 0 )
+(
+( ( 0 0 0 0 0 ) ( 0 16 0 0 0.5 ) ( 0 32 0 0 1 ) )
+( ( 8 0 0 0.25 0 ) ( 8 16 0 0.25 0.5 ) ( 8 32 0 0.25 1 ) )
+( ( 16 0 0 0.5 0 ) ( 16 16 0 0.5 0.5 ) ( 16 32 0 0.5 1 ) )
+( ( 24 0 0 0.75 0 ) ( 24 16 0 0.75 0.5 ) ( 24 32 0 0.75 1 ) )
+( ( 32 0 0 1 0 ) ( 32 16 0 1 0.5 ) ( 32 32 0 1 1 ) )
+)
+}
+}
+}
+"""
+
+
+def test_default_q3_to_q3_conversion_loses_nothing() -> None:
+    mf = map_q1.parse(RADIANT_Q3)
+    converted, report = map_convert.convert(mf, source="q3", target="q3")
+    assert (report.warnings, report.errors) == ([], [])
+    assert map_writer.serialize(converted, dialect="q3").replace('"', "").split() == (
+        RADIANT_Q3.replace('"', "").split())
+
+
+def test_q3_remap_keeps_brushdef_and_patch_syntax() -> None:
+    options = map_convert.ConvertOptions(texture_map={"*": "{fence"})
+    converted, report = map_convert.convert(
+        map_q1.parse(RADIANT_Q3), source="q3", target="q3", options=options)
+    again = map_q1.parse(map_writer.serialize(converted, dialect="q3"))
+    primitive, patch = again.entities[0].brushes
+    assert (primitive.raw_kind, patch.raw_kind) == ("brushDef", "patchDef2")
+    faces = map_convert.bd3_mod.parse_primitive_brush(primitive).faces
+    assert {face.tex.name for face in faces} == {"{fence"}
+    assert {face.tex.contents for face in faces} == {134217728}
+    name, grid = map_convert.patch_mod.parse_patch_def2_block(patch.raw_payload)
+    assert (name, grid.width, grid.height) == ("{fence", 5, 3)
+    assert (report.warnings, report.errors) == ([], [])
+
+
+def test_default_q3_to_q1_conversion_tessellates_and_scales_textures() -> None:
+    mf = map_q1.parse(RADIANT_Q3)
+    options = map_convert.ConvertOptions(
+        tessellation_level=1, texture_sizes={"base_wall/c_met5_1": (128, 64)})
+    converted, report = map_convert.convert(mf, source="q3", target="q1", options=options)
+    primitive, *patches = converted.entities[0].brushes
+    # 1/128 repeats per unit: one unit covers one texel across and half a texel down.
+    for face in primitive.faces[1:5]:
+        assert (abs(face.tex.xscale), abs(face.tex.yscale)) == (1.0, 2.0)
+    assert (report.patches_tessellated, report.brushdef3_converted) == (1, 1)
+    assert (report.warnings, report.errors) == ([], [])
+    # The textured side of each thin brush is the visible side of the patch.
+    assert len(patches) == 2
+    assert all(brush.faces[0].plane.normal == Vec3(0, 0, 1) for brush in patches)
+
+
+def test_unknown_primitive_texture_size_is_reported() -> None:
+    _, report = map_convert.convert(map_q1.parse(RADIANT_Q3), source="q3", target="q2")
+    assert len(report.warnings) == 1
+    assert "assumes 64x64: base_wall/c_met5_1" in report.warnings[0]

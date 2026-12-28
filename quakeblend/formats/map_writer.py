@@ -2,8 +2,8 @@
 ``.map`` text targeting Q1, Q2, or Q3.
 
 Companion to :mod:`quakeblend.formats.map_q1` (parser). Parsed brush-primitive
-faces (``brushDef3``) are serialized through :mod:`~quakeblend.formats.brushdef3`;
-captured Bezier patch payloads are preserved verbatim.
+faces are serialized through :mod:`~quakeblend.formats.brushdef3`; captured
+Bezier patch payloads are preserved verbatim.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 from . import brushdef3 as bd3_mod
-from .map_q1 import MapBrush, MapEntity, MapFace, MapFile
+from .map_q1 import MapBrush, MapEntity, MapFace, MapFile, TexInfo
 
 
 Dialect = Literal["q1", "q2", "q3"]
@@ -57,6 +57,22 @@ def _quote(s: str) -> str:
     return '"' + escaped + '"'
 
 
+def _texture_name(name: str) -> str:
+    """Quote a name only when whitespace would otherwise split it."""
+    return _quote(name) if any(char.isspace() for char in name) else name
+
+
+def _trailing_fields(tex: TexInfo, dialect: Dialect) -> list[str]:
+    """Return ``contents flags value`` where the dialect needs or keeps them.
+
+    Q2 faces always carry the trio so editors that expect it parse cleanly. In
+    Q3 it is optional but holds the detail flag, so it follows the source.
+    """
+    if dialect == "q2" or (dialect == "q3" and tex.has_q2_trailing_fields):
+        return [str(int(tex.contents)), str(int(tex.surface_flags)), str(int(tex.value))]
+    return []
+
+
 def _encode_map_text(text: str) -> bytes:
     try:
         return text.encode("latin-1", errors="strict")
@@ -88,27 +104,13 @@ def _as_valve220(face: MapFace) -> MapFace:
     return replace(face, tex=tex)
 
 
-def _valve_axis_components(face: MapFace, axis) -> tuple[float, float, float]:
-    """Decompose an axis into Standard S/T axes plus the face normal."""
-    s_base, t_base = bd3_mod.base_axes_for_normal(face.plane.normal)
-    normal = face.plane.normal
-    determinant = s_base.dot(t_base.cross(normal))
-    if abs(determinant) <= 1e-9:
-        raise ValueError("face basis is degenerate")
-    return (
-        axis.dot(t_base.cross(normal)) / determinant,
-        axis.dot(normal.cross(s_base)) / determinant,
-        axis.dot(s_base.cross(t_base)) / determinant,
-    )
-
-
 def _standard_projection_loss(face: MapFace) -> str | None:
     if not face.tex.is_valve220:
         return None
     assert face.tex.s_axis is not None and face.tex.t_axis is not None
     try:
-        s_x, s_y, _ = _valve_axis_components(face, face.tex.s_axis)
-        t_x, t_y, _ = _valve_axis_components(face, face.tex.t_axis)
+        s_x, s_y, _ = bd3_mod.base_axis_components(face.plane.normal, face.tex.s_axis)
+        t_x, t_y, _ = bd3_mod.base_axis_components(face.plane.normal, face.tex.t_axis)
     except ValueError as exc:
         return str(exc)
     s_length = math.hypot(s_x, s_y)
@@ -160,10 +162,10 @@ def _as_standard(face: MapFace) -> MapFace:
     if not face.tex.is_valve220:
         return face
     assert face.tex.s_axis is not None and face.tex.t_axis is not None
-    s_cos, s_neg_sin, s_normal = _valve_axis_components(
-        face, face.tex.s_axis
+    s_cos, s_neg_sin, s_normal = bd3_mod.base_axis_components(
+        face.plane.normal, face.tex.s_axis
     )
-    t_sin, t_cos, t_normal = _valve_axis_components(face, face.tex.t_axis)
+    t_sin, t_cos, t_normal = bd3_mod.base_axis_components(face.plane.normal, face.tex.t_axis)
     s_length = math.hypot(s_cos, s_neg_sin)
     t_length = math.hypot(t_sin, t_cos)
     if s_length > 1e-9:
@@ -201,18 +203,12 @@ def _serialize_face_standard(face: MapFace, *, dialect: Dialect) -> str:
     tex = face.tex
     parts = [
         _fmt_vec(face.p1), _fmt_vec(face.p2), _fmt_vec(face.p3),
-        tex.name,
+        _texture_name(tex.name),
         _fmt_num(tex.xoffset), _fmt_num(tex.yoffset),
         _fmt_num(tex.rotation),
         _fmt_num(tex.xscale), _fmt_num(tex.yscale),
+        *_trailing_fields(tex, dialect),
     ]
-    if dialect == "q2":
-        # Always emit the trailing trio so editors that expect them parse cleanly.
-        parts.extend([
-            str(int(tex.contents)),
-            str(int(tex.surface_flags)),
-            str(int(tex.value)),
-        ])
     return " ".join(parts)
 
 
@@ -224,18 +220,13 @@ def _serialize_face_valve220(face: MapFace, *, dialect: Dialect) -> str:
     t = tex.t_axis
     parts = [
         _fmt_vec(face.p1), _fmt_vec(face.p2), _fmt_vec(face.p3),
-        tex.name,
+        _texture_name(tex.name),
         f"[ {_fmt_num(s.x)} {_fmt_num(s.y)} {_fmt_num(s.z)} {_fmt_num(tex.s_offset)} ]",
         f"[ {_fmt_num(t.x)} {_fmt_num(t.y)} {_fmt_num(t.z)} {_fmt_num(tex.t_offset)} ]",
         _fmt_num(tex.rotation),
         _fmt_num(tex.xscale), _fmt_num(tex.yscale),
+        *_trailing_fields(tex, dialect),
     ]
-    if dialect == "q2":
-        parts.extend([
-            str(int(tex.contents)),
-            str(int(tex.surface_flags)),
-            str(int(tex.value)),
-        ])
     return " ".join(parts)
 
 
@@ -263,9 +254,9 @@ def _serialize_brush(brush: MapBrush, *, dialect: Dialect, projection: Projectio
             lines.append(indent + line)
         if not payload.endswith("}"):
             lines.append(indent + "}")
-    elif brush.raw_kind in ("brushDef3", "brushDef"):
+    elif brush.raw_kind in bd3_mod.PRIMITIVE_KINDS:
         if brush.faces:
-            body = bd3_mod.serialize_brushdef3(brush, indent=indent)
+            body = bd3_mod.serialize_primitive_brush(brush, indent=indent)
             for line in body.splitlines():
                 lines.append(indent + line)
         else:
@@ -309,8 +300,8 @@ def serialize(mf: MapFile, *, dialect: Dialect = "q1",
     * ``"q1"`` — standard / Valve220 only; trailing ``contents flags value``
       ints are stripped from face lines.
     * ``"q2"`` — like Q1 but always emits the three trailing ints.
-    * ``"q3"`` — like Q1 plus support for ``brushDef3``/``patchDef2`` brushes
-      preserved as raw blocks.
+    * ``"q3"`` — keeps the trailing ints of faces that have them, and supports
+      brush primitives and patches, preserved as raw blocks.
 
     ``projection`` controls Standard vs Valve220 face syntax:
 

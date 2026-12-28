@@ -1,21 +1,27 @@
-"""Quake 3 ``brushDef3`` (a.k.a. brush primitives) parser and serializer.
+"""Brush-primitive parser and serializer (``brushDef`` and ``brushDef3``).
 
-Face syntax inside a ``brushDef3 { ... }`` block::
+Both block kinds pair a plane with a 2×3 texture matrix. They differ in how the
+plane is written:
 
-    ( nx ny nz d ) ( ( a b c ) ( d e f ) ) TEXNAME contents flags value
+* ``brushDef`` (Quake 3) uses three points, like every other Quake face::
 
-Each face stores a plane equation directly (``normal · p = d``) plus a 2×3
-texture matrix that maps a 2D projected point — produced from the world-space
-position via the standard Quake "base axes" lookup — into ``(s, t)``
-normalised texture coordinates::
+      ( p1 ) ( p2 ) ( p3 ) ( ( a b c ) ( d e f ) ) TEXNAME contents flags value
 
-    proj_x, proj_y = base_project(world_pos, plane.normal)
-    s = a * proj_x + b * proj_y + c
-    t = d * proj_x + e * proj_y + f
+* ``brushDef3`` (Doom 3, Quake 4) uses the plane equation
+  ``normal · p + d = 0``::
 
-This module keeps the matrix verbatim on :class:`~quakeblend.formats.map_q1.TexInfo.tex_matrix`
-so a Q3 → Q3 round-trip is bit-for-bit identical. Lossy conversion to a
-Standard face for Q1/Q2 export lives in :mod:`quakeblend.formats.map_convert`.
+      ( nx ny nz d ) ( ( a b c ) ( d e f ) ) "TEXNAME" contents flags value
+
+The matrix maps a point, projected onto the two axes from
+:func:`primitive_axes`, straight to normalised texture coordinates::
+
+    x, y = p · tex_x, p · tex_y
+    s = a * x + b * y + c
+    t = d * x + e * y + f
+
+The matrix is kept on :class:`~quakeblend.formats.map_q1.TexInfo.tex_matrix`, so
+mesh import can apply it exactly. Conversion to a Standard face for Q1/Q2 export
+is lossy; see :func:`to_standard_face`.
 """
 
 from __future__ import annotations
@@ -23,42 +29,17 @@ from __future__ import annotations
 import math
 from typing import List
 
-from .common import Plane, Vec3, parse_finite_float
+from .common import Plane, Vec3, parse_finite_float, tokenize_block, unquote
 from .map_q1 import MapBrush, MapFace, TexInfo
 
 
-# ---------------------------------------------------------------- tokenizer
-
-
-def _tokenize(text: str) -> List[str]:
-    out: List[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if c in " \t\r\n":
-            i += 1
-            continue
-        if c == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if c in "(){}":
-            out.append(c)
-            i += 1
-            continue
-        j = i
-        while j < n and text[j] not in " \t\r\n(){}":
-            j += 1
-        out.append(text[i:j])
-        i = j
-    return out
+PRIMITIVE_KINDS = ("brushDef", "brushDef3")
 
 
 # ----------------------------------------------------------- base axes table
 
 
-# Mirror of the idTech ``baseaxis`` lookup used in Q3 brush primitives.
+# Mirror of the idTech ``baseaxis`` lookup behind Standard texture projection.
 # Each row is ``(reference_normal, s_axis, t_axis)``; the row whose reference
 # normal has the largest positive dot with the face normal wins.
 _BASE_AXES: tuple[tuple[Vec3, Vec3, Vec3], ...] = (
@@ -83,6 +64,46 @@ def base_axes_for_normal(normal: Vec3) -> tuple[Vec3, Vec3]:
             best_s = s
             best_t = t
     return best_s, best_t
+
+
+def base_axis_components(normal: Vec3, axis: Vec3) -> tuple[float, float, float]:
+    """Decompose ``axis`` into the Standard S/T axes plus the face normal."""
+    s_base, t_base = base_axes_for_normal(normal)
+    determinant = s_base.dot(t_base.cross(normal))
+    if abs(determinant) <= 1e-9:
+        raise ValueError("face basis is degenerate")
+    return (
+        axis.dot(t_base.cross(normal)) / determinant,
+        axis.dot(normal.cross(s_base)) / determinant,
+        axis.dot(s_base.cross(t_base)) / determinant,
+    )
+
+
+def primitive_axes(normal: Vec3) -> tuple[Vec3, Vec3]:
+    """Return the ``(tex_x, tex_y)`` axes brush primitives are projected on.
+
+    Same construction as ``ComputeAxisBase`` in q3map2 and Doom 3: rotate X onto
+    the face normal and carry Y and -Z along. These lie in the face plane, unlike
+    the Standard axes from :func:`base_axes_for_normal`.
+    """
+    x, y, z = (0.0 if abs(value) < 1e-6 else value for value in normal)
+    pitch = -math.atan2(z, math.hypot(x, y))
+    yaw = math.atan2(y, x)
+    return (
+        Vec3(-math.sin(yaw), math.cos(yaw), 0.0),
+        Vec3(-math.sin(pitch) * math.cos(yaw),
+             -math.sin(pitch) * math.sin(yaw),
+             -math.cos(pitch)),
+    )
+
+
+def primitive_uv(tex: TexInfo, point: Vec3, normal: Vec3) -> tuple[float, float]:
+    """Return the normalised ``(s, t)`` of ``point`` on a brush-primitive face."""
+    assert tex.tex_matrix is not None
+    tex_x, tex_y = primitive_axes(normal)
+    x, y = point.dot(tex_x), point.dot(tex_y)
+    (a, b, c), (d, e, f) = tex.tex_matrix
+    return a * x + b * y + c, d * x + e * y + f
 
 
 # -------------------------------------------------- plane → three points
@@ -120,55 +141,51 @@ def _three_points_from_plane(plane: Plane) -> tuple[Vec3, Vec3, Vec3]:
 # ----------------------------------------------------------------- parsing
 
 
-def parse_brushdef3_block(payload: str) -> MapBrush:
-    """Parse the inner body of a ``brushDef3 { ... }`` block."""
-    tokens = _tokenize(payload)
-    if tokens and tokens[0] == "{":
-        tokens = tokens[1:]
-    if tokens and tokens[-1] == "}":
-        tokens = tokens[:-1]
-
+def parse_primitive_block(payload: str, kind: str) -> MapBrush:
+    """Parse the inner body of a ``brushDef`` or ``brushDef3`` block."""
+    if kind not in PRIMITIVE_KINDS:
+        raise ValueError(f"unknown brush primitive {kind!r}")
+    tokens = tokenize_block(payload)
     faces: List[MapFace] = []
     i = 0
     n = len(tokens)
 
-    def expect(idx: int, want: str) -> int:
-        if idx >= n or tokens[idx] != want:
-            got = tokens[idx] if idx < n else "<eof>"
+    def expect(want: str) -> None:
+        nonlocal i
+        got = tokens[i] if i < n else "<eof>"
+        if got != want:
             raise ValueError(f"expected {want!r}, got {got!r}")
-        return idx + 1
+        i += 1
+
+    def numbers(count: int, what: str) -> tuple[float, ...]:
+        nonlocal i
+        expect("(")
+        values = tuple(
+            parse_finite_float(tokens[i + offset], context=f"{kind} {what}")
+            for offset in range(count)
+        )
+        i += count
+        expect(")")
+        return values
+
+    # Editors may store quoted key/value pairs ahead of the first face.
+    while i < n and tokens[i].startswith('"'):
+        i += 2
 
     while i < n:
         if faces and tokens[i] != "(":
             break
         try:
-            # Plane: ( nx ny nz d )
-            i = expect(i, "(")
-            nx = parse_finite_float(tokens[i], context="brushDef3 plane")
-            ny = parse_finite_float(tokens[i + 1], context="brushDef3 plane")
-            nz = parse_finite_float(tokens[i + 2], context="brushDef3 plane")
-            dist = parse_finite_float(tokens[i + 3], context="brushDef3 plane")
-            i += 4
-            i = expect(i, ")")
-            # Texture matrix: ( ( a b c ) ( d e f ) )
-            i = expect(i, "(")
-            i = expect(i, "(")
-            row0 = [
-                parse_finite_float(tokens[i + offset], context="brushDef3 matrix")
-                for offset in range(3)
-            ]
-            i += 3
-            i = expect(i, ")")
-            i = expect(i, "(")
-            row1 = [
-                parse_finite_float(tokens[i + offset], context="brushDef3 matrix")
-                for offset in range(3)
-            ]
-            i += 3
-            i = expect(i, ")")
-            i = expect(i, ")")
+            if kind == "brushDef3":
+                nx, ny, nz, d = numbers(4, "plane")
+                p1, p2, p3 = _three_points_from_plane(Plane(Vec3(nx, ny, nz), -d))
+            else:
+                p1, p2, p3 = (Vec3(*numbers(3, "plane point")) for _ in range(3))
+            expect("(")
+            tex_matrix = (numbers(3, "matrix"), numbers(3, "matrix"))
+            expect(")")
             # Texture name + optional ``contents flags value``.
-            name = tokens[i]
+            name = unquote(tokens[i])
             i += 1
             trailing: List[int] = []
             while i < n and len(trailing) < 3 and tokens[i] != "(":
@@ -181,26 +198,27 @@ def parse_brushdef3_block(payload: str) -> MapBrush:
                 except ValueError:
                     break
                 i += 1
-            contents = trailing[0] if len(trailing) >= 1 else 0
-            surface_flags = trailing[1] if len(trailing) >= 2 else 0
-            value = trailing[2] if len(trailing) >= 3 else 0
-
-            plane = Plane(Vec3(nx, ny, nz), dist)
-            p1, p2, p3 = _three_points_from_plane(plane)
+            contents, surface_flags, value = (*trailing, 0, 0, 0)[:3]
             tex = TexInfo(
                 name=name,
-                tex_matrix=((row0[0], row0[1], row0[2]),
-                            (row1[0], row1[1], row1[2])),
+                tex_matrix=tex_matrix,
                 contents=contents, surface_flags=surface_flags, value=value,
                 has_q2_trailing_fields=bool(trailing),
             )
             faces.append(MapFace(p1=p1, p2=p2, p3=p3, tex=tex))
         except (IndexError, ValueError) as exc:
             raise ValueError(
-                f"malformed brushDef3 face near token {i}: {exc}"
+                f"malformed {kind} face near token {i}: {exc}"
             ) from exc
 
-    return MapBrush(faces=faces, raw_kind="brushDef3", raw_payload=payload)
+    return MapBrush(faces=faces, raw_kind=kind, raw_payload=payload)
+
+
+def parse_primitive_brush(brush: MapBrush) -> MapBrush:
+    """Return ``brush`` with its faces parsed, reading ``raw_payload`` if needed."""
+    if brush.faces and all(face.tex.is_brush_primitive for face in brush.faces):
+        return brush
+    return parse_primitive_block(brush.raw_payload, brush.raw_kind)
 
 
 # --------------------------------------------------------------- serialize
@@ -208,11 +226,13 @@ def parse_brushdef3_block(payload: str) -> MapBrush:
 
 def _fmt_num(x: float) -> str:
     """Format a float compactly (no trailing zeros, no scientific notation)."""
-    if x == 0.0:
-        return "0"
     if x == int(x) and abs(x) < 1e15:
         return str(int(x))
-    return f"{x:.6f}".rstrip("0").rstrip(".")
+    return f"{x:.10f}".rstrip("0").rstrip(".")
+
+
+def _fmt_group(values) -> str:
+    return "( " + " ".join(_fmt_num(value) for value in values) + " )"
 
 
 def _identity_matrix(scale: float = 1.0 / 64.0
@@ -221,91 +241,75 @@ def _identity_matrix(scale: float = 1.0 / 64.0
     return ((scale, 0.0, 0.0), (0.0, scale, 0.0))
 
 
-def serialize_brushdef3_face(face: MapFace) -> str:
-    plane = face.plane
-    n = plane.normal
-    d = plane.dist
-    if face.tex.tex_matrix is not None:
-        m = face.tex.tex_matrix
+def serialize_primitive_face(face: MapFace, kind: str) -> str:
+    if kind == "brushDef3":
+        plane = face.plane
+        planes = [_fmt_group((*plane.normal, -plane.dist))]
+        name = f'"{face.tex.name}"'
     else:
-        m = _identity_matrix()
-    parts = [
-        f"( {_fmt_num(n.x)} {_fmt_num(n.y)} {_fmt_num(n.z)} {_fmt_num(d)} )",
-        f"( ( {_fmt_num(m[0][0])} {_fmt_num(m[0][1])} {_fmt_num(m[0][2])} )"
-        f" ( {_fmt_num(m[1][0])} {_fmt_num(m[1][1])} {_fmt_num(m[1][2])} ) )",
-        face.tex.name,
+        planes = [_fmt_group(point) for point in (face.p1, face.p2, face.p3)]
+        name = face.tex.name
+    row_s, row_t = face.tex.tex_matrix or _identity_matrix()
+    return " ".join([
+        *planes,
+        f"( {_fmt_group(row_s)} {_fmt_group(row_t)} )",
+        name,
         str(int(face.tex.contents)),
         str(int(face.tex.surface_flags)),
         str(int(face.tex.value)),
-    ]
-    return " ".join(parts)
+    ])
 
 
-def serialize_brushdef3(brush: MapBrush, *, indent: str = "  ") -> str:
-    """Emit a ``brushDef3 { ... }`` block (without the outer brush braces)."""
-    lines = ["brushDef3", "{"]
+def serialize_primitive_brush(brush: MapBrush, *, indent: str = "  ") -> str:
+    """Emit a ``brushDef``/``brushDef3`` block (without the outer brush braces)."""
+    lines = [brush.raw_kind, "{"]
     for face in brush.faces:
-        lines.append(indent + serialize_brushdef3_face(face))
+        lines.append(indent + serialize_primitive_face(face, brush.raw_kind))
     lines.append("}")
     return "\n".join(lines)
 
 
-# ---------------------------------------- brushDef3 → Standard face helper
+# ------------------------------------- brush primitive → Standard face helper
 
 
-def to_standard_face(face: MapFace) -> MapFace:
-    """Best-effort conversion of a ``brushDef3`` face to a Standard face.
+DEFAULT_TEXTURE_SIZE = (64, 64)
 
-    The 2×3 texture matrix is decomposed into ``(xscale, yscale, rotation,
-    xoffset, yoffset)``. Conversion is exact when the matrix is a uniform
-    rotation+scale+translate; shear is approximated.
+
+def to_standard_face(face: MapFace,
+                     texture_size: tuple[int, int] = DEFAULT_TEXTURE_SIZE) -> MapFace:
+    """Best-effort conversion of a brush-primitive face to a Standard face.
+
+    The matrix yields normalised coordinates while Standard projection counts
+    texels, so the result depends on ``texture_size``. It is exact when the
+    mapping, seen along the Standard projection axis, is a rotation plus
+    independent S/T scales; anything sheared is approximated.
     """
     if face.tex.tex_matrix is None:
         return face
-    (a, b, c), (d, e, f) = face.tex.tex_matrix
-    # Each matrix row maps base-axes-projected XY into a *normalised* texture
-    # coord. The Standard projection stores coords in *texel* units divided by
-    # texture size at render time, so the inverse scaling is ``1 / |row|``.
-    sx_len = math.hypot(a, b)
-    sy_len = math.hypot(d, e)
-    xscale = (1.0 / sx_len) if sx_len > 1e-9 else 1.0
-    yscale = (1.0 / sy_len) if sy_len > 1e-9 else 1.0
-    rotation = math.degrees(math.atan2(b, a)) if sx_len > 1e-9 else 0.0
-    # The matrix translation is applied after the linear part, i.e. the
-    # un-scaled texel offset is ``c / sx_len`` (and likewise for y).
-    xoffset = (c / sx_len) if sx_len > 1e-9 else 0.0
-    yoffset = (f / sy_len) if sy_len > 1e-9 else 0.0
-    new_tex = TexInfo(
+    plane = face.plane
+    tex_x, tex_y = primitive_axes(plane.normal)
+
+    # Texels per unit along the Standard S/T axes. The part along the normal is
+    # the same for every point on the plane, so it belongs in the offset.
+    rows = []
+    for (x, y, offset), size in zip(face.tex.tex_matrix, texture_size):
+        s, t, along_normal = base_axis_components(plane.normal, tex_x * x + tex_y * y)
+        rows.append((s * size, t * size, (offset + along_normal * plane.dist) * size))
+    (ss, st, xoffset), (ts, tt, yoffset) = rows
+
+    # Standard rows are (cos, -sin) / xscale and (sin, cos) / yscale.
+    s_length = math.hypot(ss, st)
+    angle = math.atan2(-st, ss) if s_length > 1e-9 else math.atan2(ts, tt)
+    t_length = math.copysign(math.hypot(ts, tt), ts * math.sin(angle) + tt * math.cos(angle))
+    tex = TexInfo(
         name=face.tex.name,
         xoffset=xoffset, yoffset=yoffset,
-        rotation=rotation,
-        xscale=xscale, yscale=yscale,
+        rotation=math.degrees(angle),
+        xscale=1.0 / s_length if s_length > 1e-9 else 1.0,
+        yscale=1.0 / t_length if abs(t_length) > 1e-9 else 1.0,
         contents=face.tex.contents,
         surface_flags=face.tex.surface_flags,
         value=face.tex.value,
         has_q2_trailing_fields=face.tex.has_q2_trailing_fields,
     )
-    return MapFace(p1=face.p1, p2=face.p2, p3=face.p3, tex=new_tex)
-
-
-def to_standard_brush(brush: MapBrush) -> MapBrush:
-    """Convert a ``brushDef3``/``brushDef`` brush to an equivalent Standard brush.
-
-    If ``brush.faces`` are not already parsed brushDef3 faces (e.g. the brush
-    came straight from the top-level ``.map`` tokenizer with only
-    ``raw_payload`` populated), the payload is parsed first via
-    :func:`parse_brushdef3_block`. Each face's 2×3 texture matrix is then
-    decomposed into Standard xoffset/yoffset/rotation/xscale/yscale via
-    :func:`to_standard_face`.
-
-    Shared by :mod:`quakeblend.formats.map_convert` (cross-game export) and
-    the MAP import runner (mesh geometry import), so both call sites convert
-    brushDef3 brushes identically.
-
-    Raises ``ValueError`` if ``raw_payload`` is malformed.
-    """
-    parsed = brush
-    if not brush.faces or not all(f.tex.is_brushdef3 for f in brush.faces):
-        parsed = parse_brushdef3_block(brush.raw_payload)
-    new_faces = [to_standard_face(f) for f in parsed.faces]
-    return MapBrush(faces=new_faces, raw_kind="standard", raw_payload="")
+    return MapFace(p1=face.p1, p2=face.p2, p3=face.p3, tex=tex)
