@@ -43,13 +43,23 @@ def test_game_specific_semantics():
     assert classify_tool_brush([ToolSurface("custom", surfaceparms=("clip", "hint"))], "q3")[1]
 
 
+@pytest.mark.parametrize("prefix", ["", "textures/", "Textures\\"])
+def test_q3_tool_names_work_with_and_without_prefix(prefix):
+    def classify(*names):
+        return classify_tool_brush([ToolSurface(prefix + name) for name in names], "q3")[0]
+
+    assert classify("common/clip", "common/caulk") == set()
+    assert classify("common/playerclip", "common/nodraw") == {"clip"}
+    assert classify("common/hint", "common/skip") == {"hint"}
+
+
 def test_trigger_ownership():
     options = ImportOptions(trigger_handling="SKIP")
     assert not options.model_allowed(1, {"classname": "TRIGGER_ONCE"})
     assert options.model_allowed(1, {"classname": "func_door"})
 
 
-@pytest.mark.parametrize("game,name", [("q2", "clip"), ("q3", "textures/common/clip")])
+@pytest.mark.parametrize("game,name", [("q2", "clip"), ("q3", "textures/common/clip"), ("q3", "common/clip")])
 def test_unresolved_metadata_keeps_named_tools_visible(game, name):
     from quakeblend.formats.map_q1 import TexInfo
     from quakeblend.utils.map_resources import MapResources

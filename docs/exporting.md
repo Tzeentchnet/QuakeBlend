@@ -48,13 +48,22 @@ reimport all brushes; partial-transform export is not supported.
 
 - **Auto (source)** uses the game detected or selected when the MAP was
   imported.
-- **Quake 1** writes Standard or Valve220 faces without Q2 trailing fields.
-  Q3 `brushDef3` brushes are converted to Standard faces.
+- **Quake 1** writes Standard or Valve220 faces without
+  `contents flags value`. Brush primitives are converted to Standard faces.
 - **Quake 2** writes Standard or Valve220 faces and always emits
-  `contents flags value` for every face. Q3 `brushDef3` brushes are converted
-  to Standard faces.
-- **Quake 3** permits `brushDef3`, `patchDef2`, and `patchDef3` content.
-  Standard faces can also be written unchanged.
+  `contents flags value` for every face. Brush primitives are converted to
+  Standard faces.
+- **Quake 3** keeps brush primitives, `patchDef2`, and `patchDef3` blocks.
+  Standard and Valve220 faces keep their `contents flags value` when the source
+  has them; the first value marks detail brushes.
+
+Brush primitives are `brushDef` blocks (Quake 3) and `brushDef3` blocks (Doom 3).
+Each keeps its own syntax for a Q3 target, although Q3 compilers read only
+`brushDef`. Their texture matrices are relative to the texture size, so
+conversion to Q1 or Q2 uses the sizes recorded at import. If a size is unknown,
+for example in a scene imported by QuakeBlend 1.4.0 or earlier, the exporter
+assumes 64x64 and reports the texture. Mappings that Standard projection cannot
+express, such as a rotated texture on a slope, are approximated.
 
 For Q1 and Q2 targets, `patchDef3` blocks cannot be converted and are dropped
 with a warning. For Q3 targets, they are retained as opaque source blocks.
@@ -74,11 +83,12 @@ those faces and reports warnings identifying the affected source faces.
 
 ### Q3 patches
 
-**Q3 patches** controls `patchDef2` output independently of the target game:
+**Q3 patches** controls `patchDef2` output:
 
-- **Tessellate to brushes** is the default. Each tessellated quad becomes a
-  thin six-sided brush, with the source texture on top and `skip` on the
-  other faces.
+- **Auto (target game)** is the default. It keeps patches for a Q3 target and
+  tessellates them for Q1 and Q2.
+- **Tessellate to brushes** turns each tessellated quad into a thin six-sided
+  brush, with the source texture on top and `skip` on the other faces.
 - **Drop with warning** omits each patch and reports it.
 - **Keep verbatim** retains the original block and is valid only for a Q3
   target. For Q1 or Q2, QuakeBlend warns and falls back to tessellation.
@@ -94,15 +104,15 @@ values map source texture names to destination names:
 
 ```json
 {
-  "BRICK1": "textures/base_wall/brick1",
-  "*": "textures/common/caulk"
+  "BRICK1": "base_wall/brick1",
+  "*": "common/caulk"
 }
 ```
 
 An exact key takes precedence. The optional `"*"` entry is the fallback for
 names that are not listed. This is useful when converting short Q1 or Q2
-texture names to Q3-style paths. Non-string entries are skipped with a
-warning.
+texture names to Q3-style paths. Leave out the `textures/` prefix, because Q3
+compilers add it themselves. Non-string entries are skipped with a warning.
 
 Texture remapping inside opaque `patchDef3` blocks is not supported. Such a
 block remains unchanged for Q3 output.
@@ -181,11 +191,12 @@ They are applied to the in-memory copy being exported.
 
 Conversion proceeds in this order:
 
-1. Normalize Q3 `brushDef3` brushes when the target is Q1 or Q2.
+1. Convert brush primitives to Standard faces when the target is Q1 or Q2.
 2. Keep, tessellate, or drop Q3 patch content according to the selected
    target and patch handling.
 3. Apply texture-name remapping.
-4. Strip Q2 trailers for Q1, or emit them for Q2.
+4. Strip `contents flags value` for Q1, emit it for Q2, or keep it where present
+   for Q3.
 5. Serialize each face using the selected projection mode.
 
 Warnings and conversion counts are reported in Blender when export finishes.

@@ -21,9 +21,9 @@ Two face syntaxes are supported here:
   ``( p1 ) ( p2 ) ( p3 ) TEXNAME [ ax ay az aoff ] [ bx by bz boff ] rot xscale yscale``
   where the bracketed vectors are the texture S/T axes in world space.
 
-Quake 3 ``brushDef3`` (``( p1 ) ( p2 ) ( p3 ) ( ( aa ab ac ) ( ba bb bc ) )
-TEXNAME``) and ``patchDef2`` blocks are detected and stored verbatim for the
-Q3 module to pick up; this base parser raises if asked to interpret them.
+Brush primitives (Quake 3 ``brushDef``, Doom 3 ``brushDef3``) and ``patchDef2``
+blocks are detected and stored verbatim for :mod:`quakeblend.formats.brushdef3`
+and :mod:`quakeblend.formats.patch` to interpret.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ class TexInfo:
     contents: int = 0
     value: int = 0
     has_q2_trailing_fields: bool = False
-    # Q3 brushDef3 2×3 texture matrix (None unless this came from brushDef3).
+    # 2×3 brush-primitive texture matrix (None for Standard/Valve220 faces).
     # Stored as ((a, b, c), (d, e, f)); see ``quakeblend.formats.brushdef3``.
     tex_matrix: Optional[
         tuple[tuple[float, float, float], tuple[float, float, float]]
@@ -69,7 +69,7 @@ class TexInfo:
         return self.s_axis is not None and self.t_axis is not None
 
     @property
-    def is_brushdef3(self) -> bool:
+    def is_brush_primitive(self) -> bool:
         return self.tex_matrix is not None
 
 
@@ -88,8 +88,9 @@ class MapFace:
 @dataclass
 class MapBrush:
     faces: List[MapFace] = field(default_factory=list)
-    # Raw token stream for unsupported brush flavours (brushDef3, patchDef2).
-    raw_kind: str = "standard"      # "standard" | "brushDef3" | "patchDef2"
+    # Verbatim block for flavours this parser does not interpret.
+    # "standard" | "brushDef" | "brushDef3" | "patchDef2" | "patchDef3"
+    raw_kind: str = "standard"
     raw_payload: str = ""
 
 
@@ -105,6 +106,11 @@ class MapFile:
 
 
 # ---------------------------------------------------------------- tokenizer
+
+
+# What can come straight after a brace that opens a block; anything else makes
+# the brace part of a texture name. ``""`` is the end of the file.
+_BLOCK_BRACE_FOLLOWERS = frozenset(("", " ", "\t", "\r", "\n", "(", ")", "{", "}", '"', "/"))
 
 
 class _Tokenizer:
@@ -178,6 +184,29 @@ class _Tokenizer:
         self.i = j
         return tok
 
+    def next_texture_name(self) -> str:
+        """Return a texture name, which only whitespace terminates.
+
+        Brackets are ordinary characters here: a leading ``{`` marks a masked
+        (fence) texture.
+        """
+        if self.peek() == '"':
+            return self.next()
+        start = self.i
+        self._skip_word()
+        if self.i == start:
+            raise ValueError("unexpected end of file")
+        return self.text[start:self.i]
+
+    def _skip_word(self) -> None:
+        while self.i < self.n and self.text[self.i] not in " \t\r\n":
+            self.i += 1
+
+    def _at_masked_name(self) -> bool:
+        """Whether the current ``{`` starts a name like ``{fence``, not a block."""
+        return (self.text[self.i - 1].isspace()
+                and self.text[self.i + 1:self.i + 2] not in _BLOCK_BRACE_FOLLOWERS)
+
     def expect(self, tok: str) -> None:
         got = self.next()
         if got != tok:
@@ -221,6 +250,9 @@ class _Tokenizer:
                         raise ValueError(f"unterminated {kind} block")
                     self.i += 2
                     continue
+            if depth and char == "{" and self._at_masked_name():
+                self._skip_word()
+                continue
             if char == "{":
                 depth += 1
             elif char == "}":
@@ -258,7 +290,7 @@ def _parse_face(t: _Tokenizer) -> MapFace:
     p1 = _parse_vec3(t)
     p2 = _parse_vec3(t)
     p3 = _parse_vec3(t)
-    name = t.next()
+    name = t.next_texture_name()
 
     nxt = t.peek()
     s_axis = t_axis = None

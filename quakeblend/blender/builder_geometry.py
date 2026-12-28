@@ -8,7 +8,7 @@ from typing import Iterable, Sequence
 import bmesh
 import bpy
 
-from ..formats.brushdef3 import base_axes_for_normal
+from ..formats.brushdef3 import base_axes_for_normal, primitive_uv
 from ..formats.common import Vec3
 from ..formats.csg import BrushFace
 from ..formats.map_q1 import MapBrush, TexInfo as MapTexInfo
@@ -128,7 +128,7 @@ def _build_map_brushes(
             bm_face[width_layer], bm_face[height_layer] = dimensions
             if face.texture and face.texture in slot_index:
                 bm_face.material_index = slot_index[face.texture]
-            # UVs (Standard or Valve220 — see _project_uv below).
+            # UVs (see _project_uv below).
             # We need the original MapBrush texinfo, attached via face.metadata.
             if face.metadata and "tex" in face.metadata:
                 tex: MapTexInfo = face.metadata["tex"]
@@ -147,7 +147,9 @@ def _build_map_brushes(
 
 def _project_uv(tex: MapTexInfo, p: Vec3, tex_size: tuple[int, int],
                 normal: Vec3 | None = None) -> tuple[float, float]:
-    """Project a world-space point to UV using either Valve220 or Standard math."""
+    """Project a world-space point to UV with the face's own projection."""
+    if tex.is_brush_primitive and normal is not None:
+        return primitive_uv(tex, p, normal)
     w, h = tex_size
     xscale = math.copysign(max(abs(tex.xscale), 1e-6), tex.xscale or 1.0)
     yscale = math.copysign(max(abs(tex.yscale), 1e-6), tex.yscale or 1.0)
@@ -186,7 +188,10 @@ def build_bsp_geometry(name: str, vertices: Sequence[Vec3],
                        material_list: Sequence[bpy.types.Material],
                        *, scale: float, corner_channels=None,
                        source_faces=None, shader_indices=None) -> bpy.types.Object:
-    """Build a single mesh from BSP-style face data."""
+    """Build a single mesh from BSP-style face data.
+
+    Polygons must run counter-clockwise seen from the front.
+    """
     obj = _new_mesh_object(name, collection)
     for mat in material_list:
         obj.data.materials.append(mat)

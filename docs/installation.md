@@ -3,8 +3,9 @@
 QuakeBlend is a Blender 5.0+ extension. Install a release archive for normal
 use, or build the extension archive from source.
 
-The current build has passed Windows checks on Blender 5.0.0 and 5.1.1. Other
-operating systems, Blender versions, and GPU configurations are not qualified.
+The installed extension has passed Windows checks on Blender 5.0.0, 5.1.1,
+5.2.2 LTS, and 5.3.0. Other operating systems, Blender versions, and GPU
+configurations are not qualified.
 
 ## Install a release
 

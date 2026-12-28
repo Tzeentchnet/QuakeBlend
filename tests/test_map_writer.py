@@ -347,7 +347,7 @@ def test_q3_round_trip_preserves_kinds() -> None:
     assert "patchDef2" in kinds
     assert "brushDef3" in kinds
     brush = next(b for b in mf2.entities[0].brushes if b.raw_kind == "brushDef3")
-    assert len(brushdef3.parse_brushdef3_block(brush.raw_payload).faces) == 6
+    assert len(brushdef3.parse_primitive_brush(brush).faces) == 6
 
 
 def test_q3_patch_raw_payload_preserves_header_comments_and_precision() -> None:
@@ -421,3 +421,21 @@ def test_serialize_path_rejects_non_latin_1_without_overwriting(
 
     assert destination.read_bytes() == b"existing map"
     assert set(tmp_path.iterdir()) == {destination}
+
+
+@pytest.mark.parametrize("projection", ["standard", "valve220"])
+def test_q3_faces_keep_the_trailers_they_had(projection) -> None:
+    """The first value holds Q3's detail flag."""
+    face = "( 0 0 0 ) ( 0 1 0 ) ( 1 0 0 ) base_wall/x 0 0 0 0.5 0.5"
+    for tail in ("", " 134217728 0 0"):
+        mf = map_q1.parse('{\n"classname" "worldspawn"\n{\n' + face + tail + "\n}\n}\n")
+        text = map_writer.serialize(mf, dialect="q3", projection=projection)
+        line = next(line for line in text.splitlines() if "base_wall" in line)
+        assert line.endswith("0.5 0.5" + tail)
+
+
+def test_texture_name_with_spaces_is_quoted() -> None:
+    source = ('{\n"classname" "worldspawn"\n{\n'
+              '( 0 0 0 ) ( 0 1 0 ) ( 1 0 0 ) "dir name/wall" 0 0 0 1 1\n}\n}\n')
+    mf = map_q1.parse(source)
+    assert map_q1.parse(map_writer.serialize(mf)) == mf

@@ -132,7 +132,7 @@ class EXPORT_OT_quake_map(bpy.types.Operator, ExportHelper):
             ("AUTO", "Auto (source)", "Use the source game cached at import time"),
             ("Q1", "Quake 1", "Standard / Valve220 face syntax, no trailing fields"),
             ("Q2", "Quake 2", "Standard / Valve220 + contents/flags/value trailers"),
-            ("Q3", "Quake 3", "Allow brushDef3 and patchDef2 brushes"),
+            ("Q3", "Quake 3", "Keep brush primitives, patches and contents/flags/value trailers"),
         ),
         default="AUTO",
     )
@@ -148,6 +148,8 @@ class EXPORT_OT_quake_map(bpy.types.Operator, ExportHelper):
     patch_handling: bpy.props.EnumProperty(  # type: ignore[valid-type]
         name="Q3 patches",
         items=(
+            ("AUTO", "Auto (target game)",
+             "Keep patchDef2 brushes for Q3, tessellate them for Q1 and Q2"),
             ("TESSELLATE", "Tessellate to brushes",
              "Replace patchDef2 brushes with thin extruded brush quads"),
             ("DROP", "Drop with warning",
@@ -155,7 +157,7 @@ class EXPORT_OT_quake_map(bpy.types.Operator, ExportHelper):
             ("KEEP", "Keep verbatim (Q3 target only)",
              "Pass patchDef2 blocks through unchanged; only valid for Q3 target"),
         ),
-        default="TESSELLATE",
+        default="AUTO",
     )
     tessellation_level: bpy.props.IntProperty(  # type: ignore[valid-type]
         name="Patch tessellation level",
@@ -288,8 +290,7 @@ class EXPORT_OT_quake_map(bpy.types.Operator, ExportHelper):
                 )
             texture_map = valid_texture_map
 
-        patch_handling_map = {"TESSELLATE": "tessellate", "DROP": "drop", "KEEP": "keep"}
-        patch_handling = patch_handling_map[self.patch_handling]
+        patch_handling = self.patch_handling.lower()
         if patch_handling == "keep" and target != "q3":
             self.report({"WARNING"},
                         "patch_handling=Keep requires target=Q3; falling back to Tessellate")
@@ -300,6 +301,7 @@ class EXPORT_OT_quake_map(bpy.types.Operator, ExportHelper):
             patch_handling=patch_handling,
             tessellation_level=int(self.tessellation_level),
             extrusion_thickness=float(self.extrusion_thickness),
+            texture_sizes=json.loads(coll.get("qb_texture_sizes", "{}")),
         )
 
         try:
@@ -347,7 +349,7 @@ class EXPORT_OT_quake_map(bpy.types.Operator, ExportHelper):
 
         summary_parts = [f"target={target}"]
         if report.brushdef3_converted:
-            summary_parts.append(f"brushDef3→standard={report.brushdef3_converted}")
+            summary_parts.append(f"primitives→standard={report.brushdef3_converted}")
         if report.patches_tessellated:
             summary_parts.append(f"patches_tessellated={report.patches_tessellated}")
         if report.patches_dropped:

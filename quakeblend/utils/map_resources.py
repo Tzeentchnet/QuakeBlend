@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..formats.image_info import read_image_dimensions
 from ..formats.wal import read_wal_path
-from .import_options import ToolSurface
+from .import_options import ToolSurface, q3_shader_name
 
 
 class MapResources:
@@ -18,6 +18,26 @@ class MapResources:
         self.warn = warn
         self.wals = {}
         self.surfaces = {}
+        self.shader_names = {}
+
+    def shader_name(self, name):
+        """Return the full Q3 resource name for a MAP texture name.
+
+        MAP files leave out the ``textures/`` that the compiler adds. A name is
+        used as written if it already has the prefix, or if only that resolves.
+        """
+        if name not in self.shader_names:
+            full = q3_shader_name(name)
+            try:
+                if full != name and not self._has_resource(full) and self._has_resource(name):
+                    full = name
+            except (OSError, ValueError):
+                pass  # The lookup that uses this name reports the problem.
+            self.shader_names[name] = full
+        return self.shader_names[name]
+
+    def _has_resource(self, name):
+        return bool(self.assets and (self.assets.shader(name) or self.assets.image(name)))
 
     def wal(self, name):
         if name not in self.wals:
@@ -30,7 +50,7 @@ class MapResources:
         if key not in self.sizes:
             try:
                 if self.shader_mode:
-                    size = self.assets.projection_size(self.assets.material(name))
+                    size = self.assets.projection_size(self.assets.material(self.shader_name(name)))
                 else:
                     info = self.index.resolve(name, kind=self.kind) if self.index else None
                     if info is None:
@@ -53,7 +73,7 @@ class MapResources:
             resolved = True
             try:
                 if self.game == "q3" and self.assets:
-                    shader = self.assets.shader(tex.name)
+                    shader = self.assets.shader(self.shader_name(tex.name))
                     if shader:
                         parms = tuple(item.args[0] for item in shader.directives
                                       if item.name == "surfaceparm" and len(item.args) == 1)

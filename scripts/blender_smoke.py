@@ -58,6 +58,46 @@ textures/smoke/patch
 """
 
 
+_EDITOR_Q3_MAP = """
+{
+"classname" "worldspawn"
+{
+brushDef
+{
+( -64 64 32 ) ( 64 64 32 ) ( 64 -64 32 ) ( ( 0.0078125 0 0.25 ) ( 0 0.015625 0 ) ) editor/wall 134217728 0 0
+( -64 64 32 ) ( -64 64 0 ) ( 64 64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.015625 0 ) ) editor/wall 134217728 0 0
+( 64 64 32 ) ( 64 64 0 ) ( 64 -64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.015625 0 ) ) editor/wall 134217728 0 0
+( 64 -64 32 ) ( 64 -64 0 ) ( -64 -64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.015625 0 ) ) editor/wall 134217728 0 0
+( -64 -64 32 ) ( -64 -64 0 ) ( -64 64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.015625 0 ) ) editor/wall 134217728 0 0
+( 64 -64 0 ) ( 64 64 0 ) ( -64 64 0 ) ( ( 0.0078125 0 0 ) ( 0 0.015625 0 ) ) editor/wall 134217728 0 0
+}
+}
+{
+patchDef2
+{
+editor/shiny
+( 5 3 0 0 0 )
+(
+( ( 0 0 64 0 0 ) ( 0 16 64 0 0.5 ) ( 0 32 64 0 1 ) )
+( ( 8 0 64 0.25 0 ) ( 8 16 64 0.25 0.5 ) ( 8 32 64 0.25 1 ) )
+( ( 16 0 64 0.5 0 ) ( 16 16 64 0.5 0.5 ) ( 16 32 64 0.5 1 ) )
+( ( 24 0 64 0.75 0 ) ( 24 16 64 0.75 0.5 ) ( 24 32 64 0.75 1 ) )
+( ( 32 0 64 1 0 ) ( 32 16 64 1 0.5 ) ( 32 32 64 1 1 ) )
+)
+}
+}
+{
+( -64 -64 96 ) ( -64 -63 96 ) ( -64 -64 97 ) common/clip 0 0 0 0.5 0.5 134217728 0 0
+( -64 -64 96 ) ( -64 -64 97 ) ( -63 -64 96 ) common/clip 0 0 0 0.5 0.5 134217728 0 0
+( -64 -64 96 ) ( -63 -64 96 ) ( -64 -63 96 ) common/clip 0 0 0 0.5 0.5 134217728 0 0
+( 64 64 128 ) ( 64 64 129 ) ( 64 65 128 ) common/clip 0 0 0 0.5 0.5 134217728 0 0
+( 64 64 128 ) ( 65 64 128 ) ( 64 64 129 ) common/clip 0 0 0 0.5 0.5 134217728 0 0
+( 64 64 128 ) ( 64 65 128 ) ( 65 64 128 ) common/clip 0 0 0 0.5 0.5 134217728 0 0
+}
+}
+"""
+
+
 # Every face carries the Quake 2 `contents flags value` trailer; only the first
 # face uses non-zero values so both branches of the tagger are exercised.
 _Q2_MAP = """
@@ -430,6 +470,84 @@ def _check_map_workflows(extension_root: str, directory: Path) -> None:
     ) < 0.001
 
 
+def _check_editor_q3_map(extension_root: str, directory: Path) -> None:
+    """Q3 MAP text exactly as editors write it: brush primitives, a non-square
+    patch, texture names without ``textures/`` and detail trailers."""
+    map_q1 = importlib.import_module(f"{extension_root}.formats.map_q1")
+    root_folder = directory / "editor_q3"
+    (root_folder / "textures/editor").mkdir(parents=True)
+    (root_folder / "scripts").mkdir()
+    header = bytearray(18)
+    header[2], header[12], header[14], header[16] = 2, 128, 64, 24
+    (root_folder / "textures/editor/wall.tga").write_bytes(bytes(header) + bytes((40, 80, 160)) * (128 * 64))
+    (root_folder / "scripts/editor.shader").write_text(
+        "textures/editor/shiny\n{\n{\nmap textures/editor/wall.tga\n}\n}\n", encoding="ascii")
+    path = directory / "editor_q3.map"
+    path.write_text(_EDITOR_Q3_MAP, encoding="ascii")
+
+    for material_mode in ("SHADERS", "DIRECT"):
+        assert bpy.ops.quakeblend.import_map(
+            filepath=str(path), scale=0.125, texture_root=str(root_folder), wad_paths=";",
+            q3_material_mode=material_mode, patch_level=2,
+        ) == {"FINISHED"}
+        root = _source_roots(path)[-1]
+        assert root["qb_source_game"] == "q3"
+        objects = {obj.get("qb_brush_index"): obj for obj in root.all_objects if obj.type == "MESH"}
+        assert set(objects) == {0, 1, 2}
+        brush, patch, clip = (objects[index] for index in range(3))
+        assert clip["qb_tool_handling"] == "HIDDEN" and clip["qb_tool_categories"] == "clip"
+        for obj in (brush, patch):
+            # DIRECT mode has no definition for the shader-only patch texture.
+            if material_mode == "SHADERS" or obj is brush:
+                assert not any(material.get("qb_placeholder") for material in obj.data.materials)
+
+        assert len(brush.data.vertices) == 8 and len(brush.data.polygons) == 6
+        top = next(polygon for polygon in brush.data.polygons if polygon.normal.z > 0.99)
+        uv_layer = brush.data.uv_layers.active.data
+        corners = {
+            tuple(round(value * 8) for value in brush.data.vertices[brush.data.loops[index].vertex_index].co):
+                tuple(round(value, 5) for value in uv_layer[index].uv)
+            for index in top.loop_indices
+        }
+        # s = y/128 + 0.25 and t = x/64, whatever the image size; Blender flips t.
+        assert corners == {(x, y, 32): (y / 128 + 0.25, 1 - x / 64) for x in (-64, 64) for y in (-64, 64)}
+
+        assert list(patch["qb_patch_size"]) == [5, 3]
+        assert [tuple(control[:2]) for control in patch["qb_patch_control_grid"]] == [
+            (x * 8, y * 16) for y in range(3) for x in range(5)]
+        assert all(polygon.normal.z > 0.99 for polygon in patch.data.polygons)
+
+    _select_only(brush)
+    exported = directory / "editor_q3_out.map"
+    assert bpy.ops.quakeblend.export_map(filepath=str(exported)) == {"FINISHED"}
+    before, after = (map_q1.parse(text) for text in (_EDITOR_Q3_MAP, exported.read_text("latin-1")))
+    assert [(item.raw_kind, item.raw_payload.split(), item.faces) for item in after.entities[0].brushes] == [
+        (item.raw_kind, item.raw_payload.split(), item.faces) for item in before.entities[0].brushes]
+
+    assert bpy.ops.quakeblend.export_map(filepath=str(exported), target_game="Q1",
+                                         tessellation_level=1) == {"FINISHED"}
+    converted = map_q1.parse_path(exported).entities[0].brushes
+    assert len(converted) == 4 and {item.raw_kind for item in converted} == {"standard"}
+    # 1/128 and 1/64 repeats per unit on a 128x64 image are one texel per unit.
+    assert {(abs(face.tex.xscale), abs(face.tex.yscale)) for face in converted[0].faces} == {(1.0, 1.0)}
+
+
+def _check_masked_texture_map(directory: Path) -> None:
+    path = directory / "masked.map"
+    path.write_text(_Q1_MAP.replace("SMOKE", "{fence01"), encoding="ascii")
+    assert bpy.ops.quakeblend.import_map(filepath=str(path), source_game="Q1", wad_paths=";") == {"FINISHED"}
+    brush = next(obj for obj in _source_roots(path)[0].all_objects if obj.type == "MESH")
+    assert len(brush.data.polygons) == 6
+    assert brush.data.materials[0].name.startswith("{fence01")
+
+
+def _select_only(obj: bpy.types.Object) -> None:
+    for selected in bpy.context.selected_objects:
+        selected.select_set(False)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
 def _write_empty_bsp(path: Path, *, version: int, lump_count: int,
                      ibsp: bool) -> None:
     entities = b'{ "classname" "worldspawn" }\n\x00'
@@ -447,17 +565,20 @@ def _write_empty_bsp(path: Path, *, version: int, lump_count: int,
 
 
 def _write_q1_submodel_bsp(path: Path) -> None:
-    """A v29 BSP with textured and missing-texture submodel quads."""
+    """A v29 BSP with textured and missing-texture submodel quads.
+
+    Like compiler output, faces run clockwise seen from the front (here +Z).
+    """
     entities = (
         b'{ "classname" "worldspawn" }\n'
-        b'{ "classname" "func_door" "model" "*1" "targetname" "smoke_door" }\n'
+        b'{ "classname" "func_door" "model" "*1" "targetname" "smoke_door" "origin" "320 64 -32" }\n'
         b"\x00"
     )
     vertices = b"".join(
         struct.pack("<3f", x, y, z)
         for x, y, z in (
-            (0, 0, 0), (64, 0, 0), (64, 64, 0), (0, 64, 0),
-            (0, 0, 64), (64, 0, 64), (64, 64, 64), (0, 64, 64),
+            (0, 0, 0), (0, 64, 0), (64, 64, 0), (64, 0, 0),
+            (0, 0, 64), (0, 64, 64), (64, 64, 64), (64, 0, 64),
         )
     )
     # Edge 0 is unused by convention: signed ledge indices cannot encode -0.
@@ -527,12 +648,13 @@ def _write_q1_submodel_bsp(path: Path) -> None:
 def _write_ibsp_submodels(path: Path, *, version: int) -> None:
     entities = (
         b'{ "classname" "worldspawn" }\n'
-        b'{ "classname" "func_door" "model" "*1" }\n'
+        b'{ "classname" "func_door" "model" "*1" "origin" "320 64 -32" }\n'
         b'{ "classname" "info_player_start" "origin" "0 0 24" }\n'
         b'{ "classname" "light" "origin" "0 0 48" }\n\x00'
     )
-    positions = [(0, 0, 0), (64, 0, 0), (0, 64, 0),
-                 (0, 0, 64), (64, 0, 64), (0, 64, 64)]
+    # Clockwise seen from the front (+Z), like compiler output.
+    positions = [(0, 0, 0), (0, 64, 0), (64, 0, 0),
+                 (0, 0, 64), (0, 64, 64), (64, 0, 64)]
     if version == 38:
         texture = "QB_FILTER_TEXTURE"
         wal_path = path.parent / f"{texture}.wal"
@@ -560,10 +682,11 @@ def _write_ibsp_submodels(path: Path, *, version: int) -> None:
                          for row in range(3) for column in range(3))
         faces = b"".join(
             struct.pack("<12i12f2i", 0, -1, face_type, first_vertex, vertex_count,
-                        0, 0, -1, 0, 0, 0, 0,
+                        0, 0, lightmap, 0, 0, 0, 0,
                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, width, height)
-            for face_type, first_vertex, vertex_count, width, height in (
-                (1, 0, 3, 0, 0), (1, 3, 3, 0, 0), (2, 6, 9, 3, 3),
+            # q3map2 marks vertex-lit faces with lightmap -3.
+            for face_type, first_vertex, vertex_count, width, height, lightmap in (
+                (1, 0, 3, 0, 0, -1), (1, 3, 3, 0, 0, -3), (2, 6, 9, 3, 3, -3),
             )
         )
         lumps = {
@@ -617,6 +740,13 @@ def _check_bsp_import_controls(directory: Path) -> None:
                 else:
                     assert all(len(obj.data.materials) > 0 for obj in meshes)
                 assert all(obj.data.uv_layers.active is not None for obj in meshes)
+                assert all(polygon.normal.z > 0.99 for obj in meshes for polygon in obj.data.polygons)
+                for obj in meshes:
+                    expected = (10.0, 2.0, -1.0) if obj["qb_bsp_model_index"] else (0.0, 0.0, 0.0)
+                    assert tuple(obj.location) == expected
+                # A door is either its mesh or, without brush entities, an empty.
+                doors = [obj for obj in root.all_objects if obj.get("qb_prop_classname") == "func_door"]
+                assert [obj.type for obj in doors] == (["MESH"] if import_brush_entities else ["EMPTY"])
                 if version == 38:
                     world = next(obj for obj in meshes if obj["qb_bsp_model_index"] == 0)
                     uvs = {tuple(round(value, 6) for value in loop.uv)
@@ -931,7 +1061,7 @@ def _write_goldsrc_bsp(path: Path, *, color: tuple[int, int, int] = (51, 102, 15
     face_textures = (0, 1, 2, 3, 4, 1)
     vertices = b"".join(struct.pack("<3f", horizontal, vertical, face_index * 8)
                         for face_index in range(6)
-                        for horizontal, vertical in ((0, 0), (64, 0), (64, 64), (0, 64)))
+                        for horizontal, vertical in ((0, 0), (0, 64), (64, 64), (64, 0)))
     edges = struct.pack("<2H", 0, 0) + b"".join(
         struct.pack("<2H", face_index * 4 + corner, face_index * 4 + (corner + 1) % 4)
         for face_index in range(6) for corner in range(4)
@@ -996,7 +1126,8 @@ def _check_goldsrc(directory: Path) -> None:
     brush = next(obj for obj in meshes if obj["qb_bsp_model_index"] == 1)
     assert tuple(brush.location) == (4.0, 2.0, 1.0)
     bpy.context.view_layer.update()
-    assert tuple(brush.matrix_world @ brush.data.vertices[0].co) == (4.0, 2.0, 2.25)
+    assert min(tuple(brush.matrix_world @ vertex.co) for vertex in brush.data.vertices) == (4.0, 2.0, 2.25)
+    assert all(polygon.normal.z > 0.99 for obj in meshes for polygon in obj.data.polygons)
     assert len([obj for obj in root.all_objects if obj.get("qb_prop_classname") == "func_door"]) == 1
 
     def face_material(face_index: int) -> bpy.types.Material:
@@ -1651,6 +1782,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="quakeblend-smoke-") as temp_dir:
         directory = Path(temp_dir)
         _check_map_workflows(args.extension_root, directory)
+        _check_editor_q3_map(args.extension_root, directory)
+        _check_masked_texture_map(directory)
         _check_import_failure_rollback(args.extension_root, directory)
         _check_texture_case_and_face_flags(directory)
         _check_bsp_and_wad_workflows(args.extension_root, directory)

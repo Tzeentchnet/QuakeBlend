@@ -16,7 +16,7 @@ python -m pytest tests/test_map_q1.py -k "test_name"
 pwsh ./scripts/build_extension.ps1
 ```
 
-No linter is configured. Tests use plain pytest with `addopts = "-q"` and `pythonpath = ["."]`.
+Ruff is the linter (`python -m ruff check .`) and CI runs it. Tests use plain pytest with `addopts = "-q"` and `pythonpath = ["."]`.
 
 ## Architecture
 

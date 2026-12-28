@@ -199,7 +199,10 @@ class Bsp:
                         f"corrupt BSP: face {face_index} has invalid patch grid "
                         f"{width}×{height} for {face.n_vertexes} vertices"
                     )
-            if face.lm_index != -1 and not 0 <= face.lm_index < len(self.lightmaps):
+            # Negative values mean no lightmap (q3map2 writes -3 for vertex
+            # lighting). Without internal lightmaps the index refers to an
+            # external image, so there is nothing here to check it against.
+            if self.lightmaps and face.lm_index >= len(self.lightmaps):
                 raise ValueError(
                     f"corrupt BSP: face {face_index} lightmap {face.lm_index} "
                     f"out of range (lightmap_count={len(self.lightmaps)})"
